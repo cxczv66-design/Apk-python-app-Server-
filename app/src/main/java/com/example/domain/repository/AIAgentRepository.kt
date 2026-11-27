@@ -1,0 +1,330 @@
+package com.example.domain.repository
+
+import com.example.data.local.ChatDao
+import com.example.data.local.ChatMessage
+import com.example.data.local.SecurePreferencesManager
+import com.example.data.remote.GroqChatRequest
+import com.example.data.remote.GroqErrorEnvelope
+import com.example.data.remote.GroqMessage
+import com.example.data.remote.GroqTool
+import com.example.data.remote.GroqToolCall
+import com.example.data.remote.GroqToolFunction
+import com.example.data.remote.NetworkModule
+import com.example.data.remote.WebSearchEngine
+import com.example.service.ActionExecutor
+import com.example.service.EntityAccessibilityService
+import com.example.service.TelemetryBus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+
+sealed class ReasoningResult {
+    data class Success(val reply: String, val actionsExecuted: List<String>) : ReasoningResult()
+    data class Failure(val errorMessage: String) : ReasoningResult()
+}
+
+class AIAgentRepository(
+    private val chatDao: ChatDao,
+    private val preferencesManager: SecurePreferencesManager,
+    private val networkModule: NetworkModule,
+    private val webSearchEngine: WebSearchEngine,
+    private val actionExecutor: ActionExecutor
+) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    val allMessages: Flow<List<ChatMessage>> = chatDao.observeAllMessages()
+
+    suspend fun clearMemory() = withContext(Dispatchers.IO) {
+        chatDao.clearAllMessages()
+        TelemetryBus.logInfo("MEMORY", "Room database memory purged")
+    }
+
+    suspend fun runReasoningLoop(
+        userInput: String,
+        includeScreenContext: Boolean = true,
+        onStatusUpdate: (String) -> Unit = {}
+    ): ReasoningResult = withContext(Dispatchers.IO) {
+        val settings = preferencesManager.getSettings()
+        if (settings.groqApiKey.isBlank()) {
+            val err = "Groq API Key is missing. Configure it in Settings."
+            TelemetryBus.logError("AI", err)
+            return@withContext ReasoningResult.Failure(err)
+        }
+
+        val cleanInput = userInput.trim()
+        if (cleanInput.isEmpty()) {
+            return@withContext ReasoningResult.Failure("Empty directive provided.")
+        }
+
+        try {
+            onStatusUpdate("Loading neural memory…")
+            val history = chatDao.getLastMessages(limit = 20)
+
+            val screenSnapshot = if (includeScreenContext) {
+                EntityAccessibilityService.latestScreenText.value.take(1500)
+            } else {
+                ""
+            }
+
+            val augmentedUserPrompt = if (screenSnapshot.isNotBlank()) {
+                "$cleanInput\n\n[CURRENT DEVICE SCREEN SNAPSHOT]\n$screenSnapshot"
+            } else {
+                cleanInput
+            }
+
+            chatDao.insertMessage(
+                ChatMessage(
+                    role = "user",
+                    content = cleanInput
+                )
+            )
+            TelemetryBus.logInfo("AI", "User directive queued (${history.size} memory nodes loaded)")
+
+            val conversation = mutableListOf<GroqMessage>()
+            conversation.add(
+                GroqMessage(
+                    role = "system",
+                    content = settings.systemPrompt
+                )
+            )
+
+            // Rehydrate last 20 messages safely (map any stored tool messages cleanly)
+            for (msg in history) {
+                when (msg.role) {
+                    "user", "assistant" -> {
+                        if (msg.content.isNotBlank()) {
+                            conversation.add(GroqMessage(role = msg.role, content = msg.content))
+                        }
+                    }
+                    "tool" -> {
+                        if (msg.content.isNotBlank()) {
+                            conversation.add(
+                                GroqMessage(
+                                    role = "assistant",
+                                    content = "[Previous Tool Result (${msg.toolName ?: "tool"})]: ${msg.content}"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            conversation.add(GroqMessage(role = "user", content = augmentedUserPrompt))
+
+            val tools = buildToolDefinitions()
+            val executedActions = mutableListOf<String>()
+            var finalAssistantText = ""
+
+            for (iteration in 1..MAX_TOOL_ITERATIONS) {
+                onStatusUpdate("Reasoning (cycle $iteration)…")
+                TelemetryBus.logAi("GROQ", "Dispatching inference cycle $iteration (${settings.modelName})")
+
+                val request = GroqChatRequest(
+                    model = settings.modelName,
+                    messages = conversation.toList(),
+                    temperature = 0.25,
+                    maxTokens = 1024,
+                    tools = tools,
+                    toolChoice = "auto"
+                )
+
+                val api = networkModule.getGroqApi()
+                val response = api.createChatCompletion(
+                    authorization = "Bearer ${settings.groqApiKey}",
+                    request = request
+                )
+
+                if (!response.isSuccessful) {
+                    val rawError = response.errorBody()?.string().orEmpty()
+                    val parsedMsg = try {
+                        json.decodeFromString<GroqErrorEnvelope>(rawError).error?.message
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val err = "Groq HTTP ${response.code()}: ${parsedMsg ?: rawError.ifBlank { response.message() }}"
+                    TelemetryBus.logError("GROQ", err)
+                    return@withContext ReasoningResult.Failure(err)
+                }
+
+                val body = response.body()
+                val assistantMessage = body?.choices?.firstOrNull()?.message
+                if (assistantMessage == null) {
+                    val err = "Groq returned empty choice list."
+                    TelemetryBus.logError("GROQ", err)
+                    return@withContext ReasoningResult.Failure(err)
+                }
+
+                val toolCalls = assistantMessage.toolCalls.orEmpty()
+                if (toolCalls.isNotEmpty()) {
+                    conversation.add(
+                        GroqMessage(
+                            role = "assistant",
+                            content = assistantMessage.content,
+                            toolCalls = toolCalls
+                        )
+                    )
+
+                    for (toolCall in toolCalls) {
+                        onStatusUpdate("Executing tool: ${toolCall.function.name}…")
+                        val toolResult = executeToolCall(toolCall)
+                        executedActions.add("${toolCall.function.name}: ${toolResult.take(100)}")
+
+                        chatDao.insertMessage(
+                            ChatMessage(
+                                role = "tool",
+                                content = toolResult,
+                                toolCallId = toolCall.id,
+                                toolName = toolCall.function.name
+                            )
+                        )
+
+                        conversation.add(
+                            GroqMessage(
+                                role = "tool",
+                                content = toolResult,
+                                toolCallId = toolCall.id,
+                                name = toolCall.function.name
+                            )
+                        )
+                    }
+                    continue
+                }
+
+                finalAssistantText = assistantMessage.content.orEmpty().trim()
+                if (finalAssistantText.isEmpty()) {
+                    finalAssistantText = "Completed reasoning cycle with no text output."
+                }
+                break
+            }
+
+            if (finalAssistantText.isBlank()) {
+                finalAssistantText = "Max tool reasoning cycles ($MAX_TOOL_ITERATIONS) reached."
+            }
+
+            // Also execute any inline JSON device action blocks emitted directly in text
+            val inlineResults = actionExecutor.extractAndExecuteInlineActions(finalAssistantText)
+            if (inlineResults.isNotEmpty()) {
+                executedActions.addAll(inlineResults)
+                TelemetryBus.logAction("ACTION", "Executed ${inlineResults.size} inline action(s)")
+            }
+
+            chatDao.insertMessage(
+                ChatMessage(
+                    role = "assistant",
+                    content = finalAssistantText
+                )
+            )
+            TelemetryBus.logAi("HIVE", finalAssistantText.take(200))
+
+            ReasoningResult.Success(
+                reply = finalAssistantText,
+                actionsExecuted = executedActions
+            )
+        } catch (e: Exception) {
+            val err = "Reasoning failure: ${e.message ?: e::class.java.simpleName}"
+            TelemetryBus.logError("AI", err)
+            ReasoningResult.Failure(err)
+        }
+    }
+
+    private suspend fun executeToolCall(toolCall: GroqToolCall): String {
+        val fnName = toolCall.function.name
+        val rawArgs = toolCall.function.arguments
+
+        return try {
+            when (fnName) {
+                "search_web" -> {
+                    val argsObj = json.parseToJsonElement(rawArgs).jsonObject
+                    val query = argsObj["query"]?.jsonPrimitive?.content.orEmpty()
+                    TelemetryBus.logAction("TOOL", "search_web(query=\"$query\")")
+                    webSearchEngine.search(query)
+                }
+
+                "device_action" -> {
+                    TelemetryBus.logAction("TOOL", "device_action($rawArgs)")
+                    actionExecutor.executeJson(rawArgs)
+                }
+
+                else -> {
+                    TelemetryBus.logWarn("TOOL", "Unknown tool requested: $fnName")
+                    "Unsupported tool: $fnName"
+                }
+            }
+        } catch (e: Exception) {
+            val err = "Tool $fnName error: ${e.message ?: e::class.java.simpleName}"
+            TelemetryBus.logError("TOOL", err)
+            err
+        }
+    }
+
+    private fun buildToolDefinitions(): List<GroqTool> {
+        val searchSchema: JsonObject = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("query") {
+                    put("type", "string")
+                    put("description", "The web search query string to look up on DuckDuckGo.")
+                }
+            }
+            put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("query")) })
+        }
+
+        val actionSchema: JsonObject = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("action") {
+                    put("type", "string")
+                    put(
+                        "description",
+                        "Action type: shizuku_tap, shizuku_swipe, shizuku_shell, launch_app, type_text, click_text, press_back, press_home, read_screen"
+                    )
+                }
+                putJsonObject("x") { put("type", "integer") }
+                putJsonObject("y") { put("type", "integer") }
+                putJsonObject("x1") { put("type", "integer") }
+                putJsonObject("y1") { put("type", "integer") }
+                putJsonObject("x2") { put("type", "integer") }
+                putJsonObject("y2") { put("type", "integer") }
+                putJsonObject("duration_ms") { put("type", "integer") }
+                putJsonObject("text") { put("type", "string") }
+                putJsonObject("command") { put("type", "string") }
+                putJsonObject("package") { put("type", "string") }
+            }
+            put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("action")) })
+        }
+
+        return listOf(
+            GroqTool(
+                type = "function",
+                function = GroqToolFunction(
+                    name = "search_web",
+                    description = "Search the live web using DuckDuckGo and return top results with titles, URLs, and snippets.",
+                    parameters = searchSchema
+                )
+            ),
+            GroqTool(
+                type = "function",
+                function = GroqToolFunction(
+                    name = "device_action",
+                    description = "Execute a physical device control action via Shizuku ADB or Android AccessibilityService.",
+                    parameters = actionSchema
+                )
+            )
+        )
+    }
+
+    companion object {
+        private const val MAX_TOOL_ITERATIONS = 6
+    }
+}

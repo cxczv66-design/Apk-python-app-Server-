@@ -1,0 +1,449 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.local.AgentSettings
+import com.example.presentation.MainUiState
+import com.example.ui.components.CyberGridBackdrop
+import com.example.ui.components.CyberPanel
+import com.example.ui.components.CyberStaggeredReveal
+import com.example.ui.theme.AcidEmerald
+import com.example.ui.theme.CyberBorder
+import com.example.ui.theme.CyberTextMuted
+import com.example.ui.theme.CyberTextPrimary
+import com.example.ui.theme.CyberTextSecondary
+import com.example.ui.theme.CyberVoid
+import com.example.ui.theme.ElectricMagenta
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.NeonCyan
+
+@Composable
+fun SettingsScreen(
+    uiState: MainUiState,
+    onSaveSettings: (
+        groqApiKey: String,
+        proxyIp: String,
+        proxyPort: String,
+        systemPrompt: String,
+        modelName: String
+    ) -> Unit,
+    onRequestShizuku: () -> Unit,
+    onOpenAccessibility: () -> Unit,
+    onOpenOverlay: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val settings = uiState.settings
+    var apiKey by rememberSaveable { mutableStateOf(settings.groqApiKey) }
+    var proxyIp by rememberSaveable { mutableStateOf(settings.proxyIp) }
+    var proxyPort by rememberSaveable { mutableStateOf(settings.proxyPort) }
+    var modelName by rememberSaveable { mutableStateOf(settings.modelName) }
+    var systemPrompt by rememberSaveable { mutableStateOf(settings.systemPrompt) }
+    var showApiKey by remember { mutableStateOf(false) }
+
+    LaunchedEffect(settings) {
+        if (apiKey.isEmpty() && settings.groqApiKey.isNotEmpty()) apiKey = settings.groqApiKey
+        if (proxyIp.isEmpty() && settings.proxyIp.isNotEmpty()) proxyIp = settings.proxyIp
+        if (proxyPort.isEmpty() && settings.proxyPort.isNotEmpty()) proxyPort = settings.proxyPort
+        if (modelName.isEmpty()) modelName = settings.modelName
+        if (systemPrompt.isEmpty()) systemPrompt = settings.systemPrompt
+    }
+
+    val saveInteraction = remember { MutableInteractionSource() }
+    val savePressed by saveInteraction.collectIsPressedAsState()
+    val saveScale by animateFloatAsState(
+        targetValue = if (savePressed) 0.97f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "saveButtonScale"
+    )
+
+    val isProxyValid = proxyIp.trim().isNotEmpty() &&
+        (proxyPort.trim().toIntOrNull() in 1..65535)
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = NeonCyan,
+        unfocusedBorderColor = CyberBorder,
+        focusedLabelColor = NeonCyan,
+        unfocusedLabelColor = CyberTextSecondary,
+        focusedTextColor = CyberTextPrimary,
+        unfocusedTextColor = CyberTextPrimary,
+        cursorColor = NeonCyan
+    )
+
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        CyberGridBackdrop()
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 760.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            CyberStaggeredReveal(delayMillis = 0) {
+                Text(
+                    text = "NEURAL & PROXY CONFIGURATION",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = NeonCyan
+                )
+            }
+
+            // API & Model Panel
+            CyberStaggeredReveal(delayMillis = 50) {
+                CyberPanel(
+                    accentColor = if (apiKey.isNotBlank()) AcidEmerald.copy(alpha = 0.5f) else CyberBorder,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Security,
+                            contentDescription = null,
+                            tint = AcidEmerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "ENCRYPTED CREDENTIALS (AES-256)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = AcidEmerald
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text(stringResource(R.string.label_groq_api_key)) },
+                        placeholder = { Text("gsk_...", color = CyberTextMuted) },
+                        leadingIcon = {
+                            Icon(Icons.Filled.Key, contentDescription = null, tint = NeonCyan)
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showApiKey = !showApiKey }) {
+                                AnimatedContent(
+                                    targetState = showApiKey,
+                                    transitionSpec = {
+                                        fadeIn(tween(150)) togetherWith fadeOut(tween(150))
+                                    },
+                                    label = "visibilityIcon"
+                                ) { visible ->
+                                    Icon(
+                                        imageVector = if (visible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (visible) "Hide API Key" else "Show API Key",
+                                        tint = CyberTextSecondary
+                                    )
+                                }
+                            }
+                        },
+                        visualTransformation = if (showApiKey) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        singleLine = true,
+                        colors = fieldColors,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("groq_api_key_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = modelName,
+                        onValueChange = { modelName = it },
+                        label = { Text(stringResource(R.string.label_model_id)) },
+                        placeholder = {
+                            Text(AgentSettings.DEFAULT_MODEL_NAME, color = CyberTextMuted)
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Filled.Memory, contentDescription = null, tint = NeonCyan)
+                        },
+                        singleLine = true,
+                        colors = fieldColors,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("model_id_input")
+                    )
+                }
+            }
+
+            // Dynamic Proxy Panel
+            CyberStaggeredReveal(delayMillis = 100) {
+                CyberPanel(
+                    accentColor = if (isProxyValid) NeonCyan.copy(alpha = 0.6f) else CyberBorder,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Language,
+                            contentDescription = null,
+                            tint = NeonCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "DYNAMIC HTTP PROXY ROUTING",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = NeonCyan
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = isProxyValid,
+                        enter = expandVertically(tween(220)) + fadeIn(tween(220)),
+                        exit = shrinkVertically(tween(180)) + fadeOut(tween(160))
+                    ) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = NeonCyan.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 10.dp)
+                        ) {
+                            Text(
+                                text = "PROXY ARMED // ${proxyIp.trim()}:${proxyPort.trim()}",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = proxyIp,
+                            onValueChange = { proxyIp = it },
+                            label = { Text(stringResource(R.string.label_proxy_ip)) },
+                            placeholder = { Text("127.0.0.1", color = CyberTextMuted) },
+                            singleLine = true,
+                            colors = fieldColors,
+                            textStyle = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier
+                                .weight(2f)
+                                .testTag("proxy_ip_input")
+                        )
+
+                        OutlinedTextField(
+                            value = proxyPort,
+                            onValueChange = { input ->
+                                proxyPort = input.filter { it.isDigit() }.take(5)
+                            },
+                            label = { Text(stringResource(R.string.label_proxy_port)) },
+                            placeholder = { Text("8080", color = CyberTextMuted) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = fieldColors,
+                            textStyle = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("proxy_port_input")
+                        )
+                    }
+                }
+            }
+
+            // System Prompt Panel
+            CyberStaggeredReveal(delayMillis = 150) {
+                CyberPanel(
+                    accentColor = CyberBorder,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "ENTITY PERSONALITY & DIRECTIVES",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ElectricMagenta
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = systemPrompt,
+                        onValueChange = { systemPrompt = it },
+                        label = { Text(stringResource(R.string.label_system_prompt)) },
+                        minLines = 6,
+                        maxLines = 12,
+                        colors = fieldColors,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("system_prompt_input")
+                    )
+                }
+            }
+
+            CyberStaggeredReveal(delayMillis = 190) {
+                Button(
+                    onClick = {
+                        onSaveSettings(apiKey, proxyIp, proxyPort, systemPrompt, modelName)
+                    },
+                    interactionSource = saveInteraction,
+                    shape = MaterialTheme.shapes.medium,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonCyan,
+                        contentColor = CyberVoid
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .scale(saveScale)
+                        .testTag("save_settings_button")
+                ) {
+                    Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.action_save_settings),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // Device Control Bridges
+            CyberStaggeredReveal(delayMillis = 230) {
+                CyberPanel(
+                    accentColor = CyberBorder,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "HARDWARE & SYSTEM BRIDGES",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = CyberTextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRequestShizuku,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_shizuku_button")
+                        ) {
+                            Text(
+                                text = if (uiState.shizukuState.isReady) "Shizuku OK" else "Link Shizuku",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenAccessibility,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_accessibility_button")
+                        ) {
+                            Text(
+                                text = if (uiState.isAccessibilityEnabled) "Access OK" else "Accessibility",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenOverlay,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_overlay_button")
+                        ) {
+                            Text(
+                                text = if (uiState.isOverlayGranted) "Overlay OK" else "Overlay",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}

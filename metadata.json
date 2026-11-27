@@ -1,0 +1,6 @@
+{
+  "name": "The Hive Mind",
+  "description": "Autonomous cyberpunk Android AI agent powered by Groq Llama 3, DuckDuckGo web search, Shizuku shell control, and Accessibility automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

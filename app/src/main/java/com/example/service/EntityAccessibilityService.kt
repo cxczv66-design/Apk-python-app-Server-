@@ -1,0 +1,250 @@
+package com.example.service
+
+import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
+import android.content.Context
+import android.graphics.Rect
+import android.os.Bundle
+import android.provider.Settings
+import android.text.TextUtils
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.lang.ref.WeakReference
+
+class EntityAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instanceRef = WeakReference(this)
+        _isConnected.value = true
+        TelemetryBus.logInfo("ACCESS", "EntityAccessibilityService connected")
+        captureAndEmitScreenText()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        captureAndEmitScreenText()
+    }
+
+    override fun onInterrupt() {
+        TelemetryBus.logWarn("ACCESS", "EntityAccessibilityService interrupted")
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (instanceRef?.get() === this) {
+            instanceRef = null
+        }
+        _isConnected.value = false
+        TelemetryBus.logWarn("ACCESS", "EntityAccessibilityService disconnected")
+    }
+
+    fun captureAndEmitScreenText(): String {
+        val root = try {
+            rootInActiveWindow
+        } catch (e: Exception) {
+            TelemetryBus.logError("ACCESS", "Failed to access root window: ${e.message}")
+            null
+        } ?: return _latestScreenText.value
+
+        val builder = StringBuilder()
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg.isNotEmpty()) {
+            builder.appendLine("ACTIVE_PACKAGE: $pkg")
+        }
+
+        val count = intArrayOf(0)
+        collectNodeDescriptions(root, depth = 0, nodeCounter = count, out = builder)
+
+        val snapshot = builder.toString().trim()
+        if (snapshot.isNotEmpty()) {
+            _latestScreenText.value = snapshot
+            _screenTextFlow.tryEmit(snapshot)
+        }
+        return snapshot
+    }
+
+    private fun collectNodeDescriptions(
+        node: AccessibilityNodeInfo?,
+        depth: Int,
+        nodeCounter: IntArray,
+        out: StringBuilder
+    ) {
+        if (node == null || depth > MAX_TREE_DEPTH || nodeCounter[0] >= MAX_NODES) return
+        nodeCounter[0]++
+
+        val text = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val isClickable = node.isClickable
+        val isEditable = node.isEditable
+
+        if (text.isNotEmpty() || desc.isNotEmpty() || isEditable || isClickable) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val centerX = rect.centerX()
+            val centerY = rect.centerY()
+
+            val label = buildString {
+                if (text.isNotEmpty()) append(text)
+                if (desc.isNotEmpty() && desc != text) {
+                    if (isNotEmpty()) append(" | ")
+                    append(desc)
+                }
+            }
+
+            if (label.isNotEmpty() || isEditable) {
+                val flags = buildList {
+                    if (isEditable) add("EDIT")
+                    if (isClickable) add("TAP")
+                    if (node.isFocused) add("FOCUSED")
+                }.joinToString(",")
+                val tag = if (flags.isNotEmpty()) "[$flags]" else ""
+                out.appendLine("$tag \"$label\" @($centerX,$centerY)")
+            }
+        }
+
+        for (i in 0 until node.childCount) {
+            if (nodeCounter[0] >= MAX_NODES) break
+            val child = node.getChild(i)
+            collectNodeDescriptions(child, depth + 1, nodeCounter, out)
+        }
+    }
+
+    fun performTextInjection(text: String): Boolean {
+        val root = rootInActiveWindow
+        if (root == null) {
+            TelemetryBus.logError("ACCESS", "Cannot inject text: no active window")
+            return false
+        }
+
+        val targetNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: findFirstEditableNode(root)
+
+        if (targetNode == null) {
+            TelemetryBus.logWarn("ACCESS", "No focused or editable input field found on screen")
+            return false
+        }
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (ok) {
+            TelemetryBus.logAction("ACCESS", "Injected text (${text.length} chars) into active field")
+        } else {
+            TelemetryBus.logError("ACCESS", "ACTION_SET_TEXT rejected by target node")
+        }
+        return ok
+    }
+
+    fun clickNodeByText(targetText: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val matches = root.findAccessibilityNodeInfosByText(targetText)
+        for (match in matches) {
+            var current: AccessibilityNodeInfo? = match
+            var hops = 0
+            while (current != null && hops < 5) {
+                if (current.isClickable) {
+                    val clicked = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    if (clicked) {
+                        TelemetryBus.logAction("ACCESS", "Clicked UI node matching \"$targetText\"")
+                        return true
+                    }
+                }
+                current = current.parent
+                hops++
+            }
+        }
+        TelemetryBus.logWarn("ACCESS", "No clickable node found matching \"$targetText\"")
+        return false
+    }
+
+    private fun findFirstEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable && node.isEnabled) return node
+        for (i in 0 until node.childCount) {
+            val found = findFirstEditableNode(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    companion object {
+        private const val MAX_TREE_DEPTH = 16
+        private const val MAX_NODES = 120
+
+        @Volatile
+        private var instanceRef: WeakReference<EntityAccessibilityService>? = null
+
+        private val _isConnected = MutableStateFlow(false)
+        val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        private val _screenTextFlow = MutableSharedFlow<String>(
+            replay = 1,
+            extraBufferCapacity = 16,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
+        val screenTextFlow: SharedFlow<String> = _screenTextFlow.asSharedFlow()
+
+        private val _latestScreenText = MutableStateFlow("")
+        val latestScreenText: StateFlow<String> = _latestScreenText.asStateFlow()
+
+        fun injectText(text: String): Boolean {
+            val service = instanceRef?.get()
+            if (service == null) {
+                TelemetryBus.logError("ACCESS", "AccessibilityService not active; cannot inject text")
+                return false
+            }
+            return service.performTextInjection(text)
+        }
+
+        fun clickByText(text: String): Boolean {
+            val service = instanceRef?.get() ?: return false
+            return service.clickNodeByText(text)
+        }
+
+        fun performBack(): Boolean {
+            val service = instanceRef?.get() ?: return false
+            val ok = service.performGlobalAction(GLOBAL_ACTION_BACK)
+            if (ok) TelemetryBus.logAction("ACCESS", "Global BACK executed")
+            return ok
+        }
+
+        fun performHome(): Boolean {
+            val service = instanceRef?.get() ?: return false
+            val ok = service.performGlobalAction(GLOBAL_ACTION_HOME)
+            if (ok) TelemetryBus.logAction("ACCESS", "Global HOME executed")
+            return ok
+        }
+
+        fun refreshScreenSnapshot(): String {
+            return instanceRef?.get()?.captureAndEmitScreenText()
+                ?: _latestScreenText.value.ifEmpty { "AccessibilityService not connected." }
+        }
+
+        fun isAccessibilityServiceEnabledInSettings(context: Context): Boolean {
+            val expectedComponent = ComponentName(context, EntityAccessibilityService::class.java)
+            val enabledServices = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: return false
+
+            val splitter = TextUtils.SimpleStringSplitter(':')
+            splitter.setString(enabledServices)
+            while (splitter.hasNext()) {
+                val componentName = ComponentName.unflattenFromString(splitter.next())
+                if (componentName == expectedComponent) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}

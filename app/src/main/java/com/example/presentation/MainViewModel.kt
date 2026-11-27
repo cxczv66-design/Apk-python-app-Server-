@@ -1,0 +1,360 @@
+package com.example.presentation
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.AgentSettings
+import com.example.data.local.AppDatabase
+import com.example.data.local.ChatMessage
+import com.example.data.local.SecurePreferencesManager
+import com.example.data.remote.NetworkModule
+import com.example.data.remote.WebSearchEngine
+import com.example.domain.repository.AIAgentRepository
+import com.example.domain.repository.ReasoningResult
+import com.example.service.ActionExecutor
+import com.example.service.EntityAccessibilityService
+import com.example.service.HiveForegroundService
+import com.example.service.ShizukuManager
+import com.example.service.ShizukuState
+import com.example.service.TelemetryBus
+import com.example.service.TelemetryLogEntry
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+data class MainUiState(
+    val isConnected: Boolean = false,
+    val isApiConfigured: Boolean = false,
+    val shizukuState: ShizukuState = ShizukuState(),
+    val isAccessibilityEnabled: Boolean = false,
+    val isOverlayGranted: Boolean = false,
+    val isEntityRunning: Boolean = false,
+    val currentStatus: String = "STANDBY",
+    val objectiveInput: String = "",
+    val logs: List<TelemetryLogEntry> = emptyList(),
+    val messages: List<ChatMessage> = emptyList(),
+    val settings: AgentSettings = AgentSettings(),
+    val latestScreenText: String = "",
+    val statusBannerMessage: String? = null
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val preferencesManager = SecurePreferencesManager(appContext)
+    private val database = AppDatabase.getInstance(appContext)
+    private val networkModule = NetworkModule(preferencesManager)
+    private val webSearchEngine = WebSearchEngine(networkModule)
+    val shizukuManager = ShizukuManager(appContext)
+    private val actionExecutor = ActionExecutor(shizukuManager)
+    private val repository = AIAgentRepository(
+        chatDao = database.chatDao(),
+        preferencesManager = preferencesManager,
+        networkModule = networkModule,
+        webSearchEngine = webSearchEngine,
+        actionExecutor = actionExecutor
+    )
+
+    private val _isEntityRunning = MutableStateFlow(false)
+    private val _currentStatus = MutableStateFlow("STANDBY")
+    private val _objectiveInput = MutableStateFlow("")
+    private val _isAccessibilityEnabled = MutableStateFlow(false)
+    private val _isOverlayGranted = MutableStateFlow(false)
+    private val _statusBannerMessage = MutableStateFlow<String?>(null)
+
+    private var entityLoopJob: Job? = null
+
+    val uiState: StateFlow<MainUiState> = combine(
+        preferencesManager.settingsFlow,
+        shizukuManager.state,
+        _isAccessibilityEnabled,
+        _isOverlayGranted,
+        _isEntityRunning,
+        _currentStatus,
+        _objectiveInput,
+        TelemetryBus.logs,
+        repository.allMessages,
+        EntityAccessibilityService.latestScreenText,
+        _statusBannerMessage
+    ) { values ->
+        val settings = values[0] as AgentSettings
+        val shizuku = values[1] as ShizukuState
+        val accessEnabled = values[2] as Boolean
+        val overlayGranted = values[3] as Boolean
+        val entityRunning = values[4] as Boolean
+        val status = values[5] as String
+        val objective = values[6] as String
+        @Suppress("UNCHECKED_CAST")
+        val logs = values[7] as List<TelemetryLogEntry>
+        @Suppress("UNCHECKED_CAST")
+        val messages = values[8] as List<ChatMessage>
+        val screenText = values[9] as String
+        val banner = values[10] as String?
+
+        val apiReady = settings.groqApiKey.isNotBlank()
+        MainUiState(
+            isConnected = apiReady && (shizuku.isReady || accessEnabled),
+            isApiConfigured = apiReady,
+            shizukuState = shizuku,
+            isAccessibilityEnabled = accessEnabled,
+            isOverlayGranted = overlayGranted,
+            isEntityRunning = entityRunning,
+            currentStatus = status,
+            objectiveInput = objective,
+            logs = logs,
+            messages = messages,
+            settings = settings,
+            latestScreenText = screenText,
+            statusBannerMessage = banner
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = MainUiState(settings = preferencesManager.getSettings())
+    )
+
+    init {
+        TelemetryBus.logInfo("CORE", "The Hive Mind neural kernel initialized")
+        shizukuManager.initialize()
+        refreshSystemPermissions()
+        observeAccessibilityStream()
+    }
+
+    private fun observeAccessibilityStream() {
+        viewModelScope.launch {
+            EntityAccessibilityService.isConnected.collect { connected ->
+                if (connected) {
+                    _isAccessibilityEnabled.value = true
+                } else {
+                    refreshSystemPermissions()
+                }
+            }
+        }
+        viewModelScope.launch {
+            EntityAccessibilityService.screenTextFlow.collect { snapshot ->
+                val lineCount = snapshot.lines().size
+                TelemetryBus.logDebug("SCREEN", "Captured UI tree ($lineCount lines)")
+            }
+        }
+    }
+
+    fun refreshSystemPermissions() {
+        val accessEnabled = EntityAccessibilityService.isAccessibilityServiceEnabledInSettings(appContext) ||
+            EntityAccessibilityService.isConnected.value
+        val overlayGranted = Settings.canDrawOverlays(appContext)
+        _isAccessibilityEnabled.value = accessEnabled
+        _isOverlayGranted.value = overlayGranted
+        shizukuManager.refreshStatusAndBind()
+    }
+
+    fun updateObjectiveInput(value: String) {
+        _objectiveInput.value = value
+    }
+
+    fun dismissBanner() {
+        _statusBannerMessage.value = null
+    }
+
+    fun startOrStopEntity() {
+        if (_isEntityRunning.value) {
+            stopEntity()
+        } else {
+            startEntity()
+        }
+    }
+
+    fun startEntity() {
+        val settings = preferencesManager.getSettings()
+        if (settings.groqApiKey.isBlank()) {
+            val msg = "Configure Groq API Key in Settings before activating Entity."
+            _statusBannerMessage.value = msg
+            TelemetryBus.logWarn("CORE", msg)
+            return
+        }
+
+        if (_isEntityRunning.value) return
+
+        val objective = _objectiveInput.value.trim().ifEmpty {
+            "Inspect the current Android device screen, report active state, and await or assist with the active task."
+        }
+
+        _isEntityRunning.value = true
+        _currentStatus.value = "ENGAGING NEURAL LOOP"
+        TelemetryBus.logAction("CORE", "START ENTITY :: Objective = \"$objective\"")
+
+        try {
+            HiveForegroundService.start(appContext, "Autonomous Loop: ${objective.take(40)}")
+        } catch (e: Exception) {
+            TelemetryBus.logWarn("FGS", "Foreground service start skipped: ${e.message}")
+        }
+
+        entityLoopJob?.cancel()
+        entityLoopJob = viewModelScope.launch {
+            var cycle = 1
+            while (isActive && _isEntityRunning.value) {
+                val prompt = if (cycle == 1) {
+                    objective
+                } else {
+                    "Continue autonomous monitoring for objective: \"$objective\". Check the latest screen snapshot; if the objective is complete or requires no action, respond clearly with [STANDBY] and summarize."
+                }
+
+                val result = repository.runReasoningLoop(
+                    userInput = prompt,
+                    includeScreenContext = true,
+                    onStatusUpdate = { status -> _currentStatus.value = status }
+                )
+
+                when (result) {
+                    is ReasoningResult.Success -> {
+                        _currentStatus.value = "CYCLE $cycle COMPLETE"
+                        if (result.reply.contains("[STANDBY]", ignoreCase = true) ||
+                            result.actionsExecuted.isEmpty()
+                        ) {
+                            TelemetryBus.logInfo("CORE", "Objective settled after cycle $cycle; entering standby")
+                            break
+                        }
+                    }
+
+                    is ReasoningResult.Failure -> {
+                        _currentStatus.value = "ERROR: ${result.errorMessage.take(48)}"
+                        _statusBannerMessage.value = result.errorMessage
+                        break
+                    }
+                }
+
+                cycle++
+                if (cycle > MAX_AUTONOMOUS_CYCLES) {
+                    TelemetryBus.logWarn("CORE", "Autonomous cycle cap ($MAX_AUTONOMOUS_CYCLES) reached")
+                    break
+                }
+                _currentStatus.value = "OBSERVING SCREEN…"
+                delay(2000)
+            }
+
+            _isEntityRunning.value = false
+            if (_currentStatus.value.startsWith("CYCLE") || _currentStatus.value == "OBSERVING SCREEN…") {
+                _currentStatus.value = "STANDBY"
+            }
+            HiveForegroundService.stop(appContext)
+        }
+    }
+
+    fun stopEntity() {
+        entityLoopJob?.cancel()
+        entityLoopJob = null
+        _isEntityRunning.value = false
+        _currentStatus.value = "TERMINATED"
+        HiveForegroundService.stop(appContext)
+        TelemetryBus.logWarn("CORE", "Entity terminated by operator")
+    }
+
+    fun sendDirective(prompt: String) {
+        val clean = prompt.trim()
+        if (clean.isEmpty()) return
+
+        viewModelScope.launch {
+            _currentStatus.value = "PROCESSING DIRECTIVE…"
+            val result = repository.runReasoningLoop(
+                userInput = clean,
+                includeScreenContext = true,
+                onStatusUpdate = { status -> _currentStatus.value = status }
+            )
+            when (result) {
+                is ReasoningResult.Success -> {
+                    _currentStatus.value = "DIRECTIVE COMPLETE"
+                }
+                is ReasoningResult.Failure -> {
+                    _currentStatus.value = "ERROR"
+                    _statusBannerMessage.value = result.errorMessage
+                }
+            }
+        }
+    }
+
+    fun saveSettings(
+        groqApiKey: String,
+        proxyIp: String,
+        proxyPort: String,
+        systemPrompt: String,
+        modelName: String
+    ) {
+        val portTrimmed = proxyPort.trim()
+        if (proxyIp.trim().isNotEmpty() && (portTrimmed.toIntOrNull() !in 1..65535)) {
+            _statusBannerMessage.value = "Invalid Proxy Port. Must be between 1 and 65535."
+            TelemetryBus.logWarn("SETTINGS", "Rejected invalid proxy port: \"$portTrimmed\"")
+            return
+        }
+
+        preferencesManager.saveSettings(
+            groqApiKey = groqApiKey,
+            proxyIp = proxyIp,
+            proxyPort = portTrimmed,
+            systemPrompt = systemPrompt,
+            modelName = modelName
+        )
+        // Force immediate re-evaluation of OkHttpClient proxy configuration
+        networkModule.getOkHttpClient()
+        _statusBannerMessage.value = "Configuration encrypted & proxy pipeline updated."
+        TelemetryBus.logInfo("SETTINGS", "Saved encrypted configuration (model=$modelName)")
+    }
+
+    fun requestShizukuPermission() {
+        shizukuManager.requestPermission()
+    }
+
+    fun openAccessibilitySettings() {
+        try {
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(intent)
+        } catch (e: Exception) {
+            TelemetryBus.logError("ACCESS", "Could not open Accessibility Settings: ${e.message}")
+        }
+    }
+
+    fun openOverlaySettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${appContext.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(intent)
+        } catch (e: Exception) {
+            TelemetryBus.logError("OVERLAY", "Could not open Overlay Settings: ${e.message}")
+        }
+    }
+
+    fun clearMemory() {
+        viewModelScope.launch {
+            repository.clearMemory()
+            _statusBannerMessage.value = "Neural memory wiped."
+        }
+    }
+
+    fun clearLogs() {
+        TelemetryBus.clear()
+        TelemetryBus.logInfo("CORE", "Telemetry buffer cleared")
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        entityLoopJob?.cancel()
+        shizukuManager.release()
+    }
+
+    companion object {
+        private const val MAX_AUTONOMOUS_CYCLES = 8
+    }
+}
