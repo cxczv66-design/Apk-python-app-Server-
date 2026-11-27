@@ -111,4 +111,68 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("nav_tab_dashboard").performClick()
         composeRule.onNodeWithTag("start_entity_button").assertIsDisplayed()
     }
+
+    @Test
+    fun `groq chat request serializes tools type function and tool_choice auto`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = SecurePreferencesManager(context)
+        val networkModule = NetworkModule(prefs)
+
+        val request = com.example.data.remote.GroqChatRequest(
+            model = "llama-3.3-70b-versatile",
+            messages = listOf(
+                com.example.data.remote.GroqMessage(role = "system", content = "sys"),
+                com.example.data.remote.GroqMessage(role = "user", content = "search news")
+            ),
+            temperature = 0.25,
+            maxTokens = 1024,
+            tools = listOf(
+                com.example.data.remote.GroqTool(
+                    type = "function",
+                    function = com.example.data.remote.GroqToolFunction(
+                        name = "search_web",
+                        description = "Search the web for real-time information.",
+                        parameters = kotlinx.serialization.json.buildJsonObject {
+                            put("type", kotlinx.serialization.json.JsonPrimitive("object"))
+                            put(
+                                "properties",
+                                kotlinx.serialization.json.buildJsonObject {
+                                    put(
+                                        "query",
+                                        kotlinx.serialization.json.buildJsonObject {
+                                            put("type", kotlinx.serialization.json.JsonPrimitive("string"))
+                                            put("description", kotlinx.serialization.json.JsonPrimitive("The search query string."))
+                                        }
+                                    )
+                                }
+                            )
+                            put(
+                                "required",
+                                kotlinx.serialization.json.buildJsonArray {
+                                    add(kotlinx.serialization.json.JsonPrimitive("query"))
+                                }
+                            )
+                        }
+                    )
+                )
+            ),
+            toolChoice = "auto"
+        )
+
+        val encoded = networkModule.json.encodeToString(
+            com.example.data.remote.GroqChatRequest.serializer(),
+            request
+        )
+        val parsed = kotlinx.serialization.json.Json.parseToJsonElement(encoded) as kotlinx.serialization.json.JsonObject
+        assertEquals("auto", parsed["tool_choice"]?.let { (it as kotlinx.serialization.json.JsonPrimitive).content })
+        val toolsArr = parsed["tools"] as kotlinx.serialization.json.JsonArray
+        val firstTool = toolsArr[0] as kotlinx.serialization.json.JsonObject
+        assertEquals("function", (firstTool["type"] as kotlinx.serialization.json.JsonPrimitive).content)
+        val fnObj = firstTool["function"] as kotlinx.serialization.json.JsonObject
+        assertEquals("search_web", (fnObj["name"] as kotlinx.serialization.json.JsonPrimitive).content)
+        val messagesArr = parsed["messages"] as kotlinx.serialization.json.JsonArray
+        val userMsg = messagesArr[1] as kotlinx.serialization.json.JsonObject
+        org.junit.Assert.assertFalse(userMsg.containsKey("tool_calls"))
+        org.junit.Assert.assertFalse(userMsg.containsKey("tool_call_id"))
+    }
 }

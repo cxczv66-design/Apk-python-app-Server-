@@ -1,5 +1,6 @@
 package com.example.domain.repository
 
+import com.example.data.local.AgentSettings
 import com.example.data.local.ChatDao
 import com.example.data.local.ChatMessage
 import com.example.data.local.SecurePreferencesManager
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -38,10 +40,7 @@ class AIAgentRepository(
     private val webSearchEngine: WebSearchEngine,
     private val actionExecutor: ActionExecutor
 ) {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-    }
+    private val json: Json = networkModule.json
 
     val allMessages: Flow<List<ChatMessage>> = chatDao.observeAllMessages()
 
@@ -99,7 +98,7 @@ class AIAgentRepository(
                 )
             )
 
-            // Rehydrate last 20 messages safely (map any stored tool messages cleanly)
+            // Rehydrate last 20 messages safely
             for (msg in history) {
                 when (msg.role) {
                     "user", "assistant" -> {
@@ -125,13 +124,14 @@ class AIAgentRepository(
             val tools = buildToolDefinitions()
             val executedActions = mutableListOf<String>()
             var finalAssistantText = ""
+            var activeModel = settings.modelName.ifBlank { AgentSettings.DEFAULT_MODEL_NAME }
 
             for (iteration in 1..MAX_TOOL_ITERATIONS) {
                 onStatusUpdate("Reasoning (cycle $iteration)…")
-                TelemetryBus.logAi("GROQ", "Dispatching inference cycle $iteration (${settings.modelName})")
+                TelemetryBus.logAi("GROQ", "Dispatching inference cycle $iteration ($activeModel)")
 
                 val request = GroqChatRequest(
-                    model = settings.modelName,
+                    model = activeModel,
                     messages = conversation.toList(),
                     temperature = 0.25,
                     maxTokens = 1024,
@@ -140,21 +140,42 @@ class AIAgentRepository(
                 )
 
                 val api = networkModule.getGroqApi()
-                val response = api.createChatCompletion(
+                var response = api.createChatCompletion(
                     authorization = "Bearer ${settings.groqApiKey}",
                     request = request
                 )
 
+                // If HTTP 400 occurs, parse error.message and optionally retry once with robust fallback model
                 if (!response.isSuccessful) {
                     val rawError = response.errorBody()?.string().orEmpty()
-                    val parsedMsg = try {
-                        json.decodeFromString<GroqErrorEnvelope>(rawError).error?.message
-                    } catch (_: Exception) {
-                        null
+                    val errorDetail = parseGroqErrorMessage(rawError, response.message())
+
+                    if (response.code() == 400 && activeModel != FALLBACK_TOOL_MODEL &&
+                        errorDetail.contains("tool", ignoreCase = true)
+                    ) {
+                        TelemetryBus.logWarn(
+                            "GROQ",
+                            "HTTP 400 with $activeModel ($errorDetail). Retrying with fallback $FALLBACK_TOOL_MODEL…"
+                        )
+                        activeModel = FALLBACK_TOOL_MODEL
+                        val fallbackRequest = request.copy(model = activeModel)
+                        response = api.createChatCompletion(
+                            authorization = "Bearer ${settings.groqApiKey}",
+                            request = fallbackRequest
+                        )
+                    } else {
+                        val fullError = "Groq HTTP ${response.code()}: $errorDetail"
+                        TelemetryBus.logError("GROQ", fullError)
+                        return@withContext ReasoningResult.Failure(fullError)
                     }
-                    val err = "Groq HTTP ${response.code()}: ${parsedMsg ?: rawError.ifBlank { response.message() }}"
-                    TelemetryBus.logError("GROQ", err)
-                    return@withContext ReasoningResult.Failure(err)
+                }
+
+                if (!response.isSuccessful) {
+                    val rawError = response.errorBody()?.string().orEmpty()
+                    val errorDetail = parseGroqErrorMessage(rawError, response.message())
+                    val fullError = "Groq HTTP ${response.code()}: $errorDetail"
+                    TelemetryBus.logError("GROQ", fullError)
+                    return@withContext ReasoningResult.Failure(fullError)
                 }
 
                 val body = response.body()
@@ -167,18 +188,22 @@ class AIAgentRepository(
 
                 val toolCalls = assistantMessage.toolCalls.orEmpty()
                 if (toolCalls.isNotEmpty()) {
+                    // Preserve toolCalls with explicit type = "function"
+                    val normalizedToolCalls = toolCalls.map { call ->
+                        call.copy(type = call.type.ifBlank { "function" })
+                    }
                     conversation.add(
                         GroqMessage(
                             role = "assistant",
                             content = assistantMessage.content,
-                            toolCalls = toolCalls
+                            toolCalls = normalizedToolCalls
                         )
                     )
 
-                    for (toolCall in toolCalls) {
+                    for (toolCall in normalizedToolCalls) {
                         onStatusUpdate("Executing tool: ${toolCall.function.name}…")
                         val toolResult = executeToolCall(toolCall)
-                        executedActions.add("${toolCall.function.name}: ${toolResult.take(100)}")
+                        executedActions.add("${toolCall.function.name}: ${toolResult.take(120)}")
 
                         chatDao.insertMessage(
                             ChatMessage(
@@ -225,7 +250,7 @@ class AIAgentRepository(
                     content = finalAssistantText
                 )
             )
-            TelemetryBus.logAi("HIVE", finalAssistantText.take(200))
+            TelemetryBus.logAi("HIVE", finalAssistantText.take(240))
 
             ReasoningResult.Success(
                 reply = finalAssistantText,
@@ -235,6 +260,23 @@ class AIAgentRepository(
             val err = "Reasoning failure: ${e.message ?: e::class.java.simpleName}"
             TelemetryBus.logError("AI", err)
             ReasoningResult.Failure(err)
+        }
+    }
+
+    private fun parseGroqErrorMessage(rawError: String, fallbackStatusMsg: String): String {
+        if (rawError.isBlank()) return fallbackStatusMsg
+        return try {
+            val envelope = json.decodeFromString<GroqErrorEnvelope>(rawError)
+            val detail = envelope.error
+            if (detail != null && !detail.message.isNullOrBlank()) {
+                val paramNote = detail.param?.let { " [param: $it]" } ?: ""
+                val codeNote = detail.code?.let { " ($it)" } ?: ""
+                "${detail.message}$paramNote$codeNote"
+            } else {
+                rawError
+            }
+        } catch (_: Exception) {
+            rawError
         }
     }
 
@@ -268,16 +310,16 @@ class AIAgentRepository(
         }
     }
 
-    private fun buildToolDefinitions(): List<GroqTool> {
+    fun buildToolDefinitions(): List<GroqTool> {
         val searchSchema: JsonObject = buildJsonObject {
             put("type", "object")
             putJsonObject("properties") {
                 putJsonObject("query") {
                     put("type", "string")
-                    put("description", "The web search query string to look up on DuckDuckGo.")
+                    put("description", "The search query string.")
                 }
             }
-            put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("query")) })
+            put("required", buildJsonArray { add(JsonPrimitive("query")) })
         }
 
         val actionSchema: JsonObject = buildJsonObject {
@@ -301,7 +343,7 @@ class AIAgentRepository(
                 putJsonObject("command") { put("type", "string") }
                 putJsonObject("package") { put("type", "string") }
             }
-            put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("action")) })
+            put("required", buildJsonArray { add(JsonPrimitive("action")) })
         }
 
         return listOf(
@@ -309,7 +351,7 @@ class AIAgentRepository(
                 type = "function",
                 function = GroqToolFunction(
                     name = "search_web",
-                    description = "Search the live web using DuckDuckGo and return top results with titles, URLs, and snippets.",
+                    description = "Search the web for real-time information.",
                     parameters = searchSchema
                 )
             ),
@@ -326,5 +368,6 @@ class AIAgentRepository(
 
     companion object {
         private const val MAX_TOOL_ITERATIONS = 6
+        private const val FALLBACK_TOOL_MODEL = "openai/gpt-oss-20b"
     }
 }

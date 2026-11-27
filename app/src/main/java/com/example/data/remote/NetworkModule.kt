@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import com.example.data.local.SecurePreferencesManager
 import com.example.service.TelemetryBus
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -15,9 +16,11 @@ import java.util.concurrent.TimeUnit
 class NetworkModule(
     private val preferencesManager: SecurePreferencesManager
 ) {
+    @OptIn(ExperimentalSerializationApi::class)
     val json: Json = Json {
         ignoreUnknownKeys = true
-        encodeDefaults = false
+        encodeDefaults = true
+        explicitNulls = false
         isLenient = true
     }
 
@@ -47,7 +50,7 @@ class NetworkModule(
         }
 
         val loggingInterceptor = HttpLoggingInterceptor { message ->
-            TelemetryBus.logDebug("HTTP", message.take(220))
+            TelemetryBus.logDebug("HTTP", message.take(500))
         }.apply {
             level = HttpLoggingInterceptor.Level.BASIC
         }
