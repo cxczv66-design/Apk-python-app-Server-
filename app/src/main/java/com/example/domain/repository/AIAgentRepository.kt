@@ -126,6 +126,7 @@ class AIAgentRepository(
             val executedActions = mutableListOf<String>()
             var finalAssistantText = ""
             var activeModel = settings.modelName.ifBlank { AgentSettings.DEFAULT_MODEL_NAME }
+            var lastActionWasLaunch = false
 
             for (iteration in 1..MAX_TOOL_ITERATIONS) {
                 onStatusUpdate("Reasoning (cycle $iteration)…")
@@ -203,7 +204,21 @@ class AIAgentRepository(
 
                     for (toolCall in normalizedToolCalls) {
                         onStatusUpdate("Executing tool: ${toolCall.function.name}…")
-                        val toolResult = executeToolCall(toolCall)
+                        val isLaunchCall = toolCall.function.name == "device_action" &&
+                            toolCall.function.arguments.contains("\"launch_app\"", ignoreCase = true)
+
+                        val toolResult = if (lastActionWasLaunch &&
+                            toolCall.function.name == "device_action" &&
+                            toolCall.function.arguments.contains("\"read_screen\"", ignoreCase = true)
+                        ) {
+                            TelemetryBus.logInfo("TOOL", "Skipped redundant read_screen immediately after launch_app")
+                            val settled = EntityAccessibilityService.refreshScreenSnapshot().take(1500)
+                            "App launch already waited 2500ms for the new screen to load. Current settled UI:\n$settled"
+                        } else {
+                            executeToolCall(toolCall)
+                        }
+
+                        lastActionWasLaunch = isLaunchCall && !toolResult.startsWith("Launch failed", ignoreCase = true)
                         executedActions.add("${toolCall.function.name}: ${toolResult.take(120)}")
 
                         chatDao.insertMessage(

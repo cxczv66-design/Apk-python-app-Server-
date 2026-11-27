@@ -40,7 +40,10 @@ data class AgentSettings(
             - {"action": "press_back"}
             - {"action": "press_home"}
             - {"action": "read_screen"}
-            Respond concisely, think tactically, verify screen state before acting, and emit a clear final summary when the objective is achieved.
+            Critical Execution Rules:
+            1. When `launch_app` succeeds, wait for the new screen to load and inspect the `[UPDATED SCREEN SNAPSHOT]` returned by the tool BEFORE clicking anything or calling `read_screen`.
+            2. NEVER press HOME or re-launch the same app right after a successful `launch_app` unless the updated screen snapshot explicitly proves you are on an unintended app.
+            3. Always check `ACTIVE_PACKAGE` in the latest snapshot before acting, and emit a clear final summary when the objective is achieved.
         """.trimIndent()
     }
 }
