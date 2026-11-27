@@ -29,6 +29,10 @@
     <string name="label_tts_enabled">Voice Status Briefings (TTS)</string>
     <string name="desc_tts_enabled">Speak audible updates after launching apps, web searches, swipes, and task completion.</string>
     <string name="action_test_voice">Test Voice</string>
+    <string name="label_notification_listener">Notification Listener (Ears)</string>
+    <string name="desc_notification_listener">Capture incoming messages from WhatsApp, Telegram, Messenger, and Instagram.</string>
+    <string name="action_grant_notification_listener">Grant Notification Access</string>
+    <string name="action_manage_notification_listener">Notification Listener Settings</string>
 
     <string name="empty_logs">Telemetry stream idle. Configure Groq API key and initialize Entity to observe live neural trace.</string>
     <string name="empty_memory">Neural memory banks empty. Transmit a directive or launch the autonomous entity loop.</string>

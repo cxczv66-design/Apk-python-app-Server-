@@ -45,6 +45,7 @@ converterKotlinxSerialization = "2.12.0"
 jsoup = "1.24.1"
 securityCrypto = "1.1.0"
 shizuku = "13.1.5"
+mediapipeTasksGenai = "0.10.22"
 
 
 [libraries]
@@ -105,6 +106,7 @@ jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
 shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }
 shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref = "shizuku" }
+mediapipe-tasks-genai = { group = "com.google.mediapipe", name = "tasks-genai", version.ref = "mediapipeTasksGenai" }
 
 
 [plugins]

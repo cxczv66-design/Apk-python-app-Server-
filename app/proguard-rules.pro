@@ -20,6 +20,6 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
--keep class com.example.service.ShizukuShellService { *; }
+-keep class com.example.services.ShizukuShellService { *; }
 -keep class com.example.IShellService** { *; }
 

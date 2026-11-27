@@ -24,17 +24,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.presentation.MainViewModel
-import com.example.service.EntityAccessibilityService
-import com.example.service.TelemetryBus
-import com.example.ui.MainScreen
-import com.example.ui.theme.CyberBorder
-import com.example.ui.theme.CyberObsidian
-import com.example.ui.theme.CyberTextPrimary
-import com.example.ui.theme.CyberTextSecondary
-import com.example.ui.theme.CyberVoid
-import com.example.ui.theme.NeonCyan
-import com.example.ui.theme.TheHiveMindTheme
+import com.example.presentation.ui.MainScreen
+import com.example.presentation.ui.theme.CyberBorder
+import com.example.presentation.ui.theme.CyberObsidian
+import com.example.presentation.ui.theme.CyberTextPrimary
+import com.example.presentation.ui.theme.CyberTextSecondary
+import com.example.presentation.ui.theme.CyberVoid
+import com.example.presentation.ui.theme.NeonCyan
+import com.example.presentation.ui.theme.TheHiveMindTheme
+import com.example.presentation.viewmodels.MainViewModel
+import com.example.services.ScreenReader
+import com.example.utils.TelemetryBus
 import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
@@ -179,7 +179,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkAccessibilityAndOverlayOnStartup() {
-        val accessibilityReady = EntityAccessibilityService.isAccessibilityServiceEnabledInSettings(this)
+        val accessibilityReady = ScreenReader.isAccessibilityServiceEnabledInSettings(this)
         val overlayReady = Settings.canDrawOverlays(this)
         if (!accessibilityReady) {
             TelemetryBus.logWarn(
