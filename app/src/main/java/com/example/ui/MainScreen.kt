@@ -266,7 +266,9 @@ fun MainScreen(
                                 onSaveSettings = viewModel::saveSettings,
                                 onRequestShizuku = viewModel::requestShizukuPermission,
                                 onOpenAccessibility = viewModel::openAccessibilitySettings,
-                                onOpenOverlay = viewModel::openOverlaySettings
+                                onOpenOverlay = viewModel::openOverlaySettings,
+                                onToggleTts = viewModel::setTtsEnabled,
+                                onTestVoice = viewModel::testVoiceFeedback
                             )
 
                             HiveTab.MEMORY -> MemoryScreen(

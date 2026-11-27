@@ -32,7 +32,8 @@ data class DeviceActionPayload(
 )
 
 class ActionExecutor(
-    private val shizukuManager: ShizukuManager
+    private val shizukuManager: ShizukuManager,
+    private val voiceFeedbackManager: VoiceFeedbackManager? = null
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -107,10 +108,13 @@ class ActionExecutor(
                 TelemetryBus.logAction("ACTION", "Executing command: $cmd")
                 val res = shizukuManager.executeCommand(cmd)
                 if (res.success) {
-                    TelemetryBus.logInfo("ACTION", "Swipe sent; waiting ${POST_INPUT_DELAY_MS}ms for UI settle")
-                    delay(POST_INPUT_DELAY_MS)
-                    "Swiped ($x1,$y1)->($x2,$y2) in ${dur}ms and waited ${POST_INPUT_DELAY_MS}ms for UI settle."
+                    TelemetryBus.logInfo("ACTION", "Swipe sent; waiting ${POST_SWIPE_DELAY_MS}ms for scroll animation to finish")
+                    voiceFeedbackManager?.speakStatus("Swiped screen.")
+                    delay(POST_SWIPE_DELAY_MS)
+                    val freshSnapshot = EntityAccessibilityService.refreshScreenSnapshot().take(1500)
+                    "Swiped ($x1,$y1)->($x2,$y2) in ${dur}ms and waited ${POST_SWIPE_DELAY_MS}ms for scroll animation to finish.\n[UPDATED SCREEN SNAPSHOT]\n$freshSnapshot"
                 } else {
+                    voiceFeedbackManager?.speakStatus("Swipe action failed.")
                     "Swipe failed (${res.exitCode}): ${res.output}"
                 }
             }
@@ -125,20 +129,31 @@ class ActionExecutor(
                     when {
                         lowerCmd.contains("am start") || lowerCmd.contains("monkey ") -> {
                             TelemetryBus.logInfo("ACTION", "Shell launch detected; waiting ${POST_LAUNCH_DELAY_MS}ms for new app UI")
+                            voiceFeedbackManager?.speakStatus("Launching application.")
                             delay(POST_LAUNCH_DELAY_MS)
                             val screen = EntityAccessibilityService.refreshScreenSnapshot().take(1500)
                             "Shell exit=${res.exitCode}: ${res.output.ifEmpty { "(ok)" }}\n[UPDATED SCREEN SNAPSHOT AFTER ${POST_LAUNCH_DELAY_MS}ms]\n$screen"
                         }
+                        lowerCmd.contains("input swipe") -> {
+                            TelemetryBus.logInfo("ACTION", "Shell swipe detected; waiting ${POST_SWIPE_DELAY_MS}ms for scroll animation to finish")
+                            voiceFeedbackManager?.speakStatus("Swiped screen.")
+                            delay(POST_SWIPE_DELAY_MS)
+                            val screen = EntityAccessibilityService.refreshScreenSnapshot().take(1500)
+                            "Shell exit=${res.exitCode}: ${res.output.ifEmpty { "(ok)" }}\n[UPDATED SCREEN SNAPSHOT AFTER ${POST_SWIPE_DELAY_MS}ms]\n$screen"
+                        }
                         lowerCmd.contains("input tap") ||
-                            lowerCmd.contains("input swipe") ||
                             lowerCmd.contains("input keyevent") -> {
                             TelemetryBus.logInfo("ACTION", "Shell input detected; waiting ${POST_INPUT_DELAY_MS}ms for UI settle")
                             delay(POST_INPUT_DELAY_MS)
                             "Shell exit=${res.exitCode}: ${res.output.ifEmpty { "(no output)" }}"
                         }
-                        else -> "Shell exit=${res.exitCode}: ${res.output.ifEmpty { "(no output)" }}"
+                        else -> {
+                            voiceFeedbackManager?.speakStatus("Shell command completed.")
+                            "Shell exit=${res.exitCode}: ${res.output.ifEmpty { "(no output)" }}"
+                        }
                     }
                 } else {
+                    voiceFeedbackManager?.speakStatus("Shell command failed.")
                     "Shell exit=${res.exitCode}: ${res.output.ifEmpty { "(no output)" }}"
                 }
             }
@@ -151,11 +166,14 @@ class ActionExecutor(
                 TelemetryBus.logAction("ACTION", "Executing command: $cmd")
                 val res = shizukuManager.executeCommand(cmd)
                 if (res.success) {
+                    val spokenApp = formatPackageNameForSpeech(safePkg)
                     TelemetryBus.logInfo("ACTION", "Launched $safePkg; waiting ${POST_LAUNCH_DELAY_MS}ms for new screen to load")
+                    voiceFeedbackManager?.speakStatus("Launching $spokenApp.")
                     delay(POST_LAUNCH_DELAY_MS)
                     val freshSnapshot = EntityAccessibilityService.refreshScreenSnapshot().take(1500)
                     "Launched $safePkg via Shizuku and waited ${POST_LAUNCH_DELAY_MS}ms for the new screen to load. Do NOT press HOME or re-launch $safePkg.\n[UPDATED SCREEN SNAPSHOT]\n$freshSnapshot"
                 } else {
+                    voiceFeedbackManager?.speakStatus("Failed to launch ${formatPackageNameForSpeech(safePkg)}.")
                     "Launch failed (${res.exitCode}): ${res.output}"
                 }
             }
@@ -165,6 +183,7 @@ class ActionExecutor(
                 TelemetryBus.logAction("ACTION", "Executing type_text (${text.length} chars)")
                 val injected = EntityAccessibilityService.injectText(text)
                 if (injected) {
+                    voiceFeedbackManager?.speakStatus("Text entered.")
                     delay(500L)
                     "Injected text into focused input field."
                 } else {
@@ -173,6 +192,7 @@ class ActionExecutor(
                     TelemetryBus.logAction("ACTION", "Executing command: $cmd")
                     val fallback = shizukuManager.executeCommand(cmd)
                     if (fallback.success) {
+                        voiceFeedbackManager?.speakStatus("Text entered.")
                         delay(POST_INPUT_DELAY_MS)
                         "Injected text via Shizuku input fallback."
                     } else {
@@ -187,6 +207,7 @@ class ActionExecutor(
                 TelemetryBus.logAction("ACTION", "Executing click_text: \"$text\"")
                 val ok = EntityAccessibilityService.clickByText(text)
                 if (ok) {
+                    voiceFeedbackManager?.speakStatus("Selected $text.")
                     delay(POST_INPUT_DELAY_MS)
                     "Clicked node \"$text\" via Accessibility and waited ${POST_INPUT_DELAY_MS}ms for UI settle."
                 } else {
@@ -197,6 +218,7 @@ class ActionExecutor(
             "press_back" -> {
                 TelemetryBus.logAction("ACTION", "Executing press_back")
                 if (EntityAccessibilityService.performBack()) {
+                    voiceFeedbackManager?.speakStatus("Navigating back.")
                     delay(POST_INPUT_DELAY_MS)
                     "Executed BACK via Accessibility and waited ${POST_INPUT_DELAY_MS}ms."
                 } else {
@@ -204,6 +226,7 @@ class ActionExecutor(
                     TelemetryBus.logAction("ACTION", "Executing command: $cmd")
                     val res = shizukuManager.executeCommand(cmd)
                     if (res.success) {
+                        voiceFeedbackManager?.speakStatus("Navigating back.")
                         delay(POST_INPUT_DELAY_MS)
                         "Executed BACK via Shizuku and waited ${POST_INPUT_DELAY_MS}ms."
                     } else {
@@ -215,6 +238,7 @@ class ActionExecutor(
             "press_home" -> {
                 TelemetryBus.logAction("ACTION", "Executing press_home")
                 if (EntityAccessibilityService.performHome()) {
+                    voiceFeedbackManager?.speakStatus("Returning home.")
                     delay(POST_INPUT_DELAY_MS)
                     "Executed HOME via Accessibility and waited ${POST_INPUT_DELAY_MS}ms."
                 } else {
@@ -222,6 +246,7 @@ class ActionExecutor(
                     TelemetryBus.logAction("ACTION", "Executing command: $cmd")
                     val res = shizukuManager.executeCommand(cmd)
                     if (res.success) {
+                        voiceFeedbackManager?.speakStatus("Returning home.")
                         delay(POST_INPUT_DELAY_MS)
                         "Executed HOME via Shizuku and waited ${POST_INPUT_DELAY_MS}ms."
                     } else {
@@ -291,6 +316,14 @@ class ActionExecutor(
     companion object {
         private const val ACTION_TIMEOUT_MS = 15_000L
         private const val POST_LAUNCH_DELAY_MS = 2_500L
+        private const val POST_SWIPE_DELAY_MS = 2_000L
         private const val POST_INPUT_DELAY_MS = 1_000L
+
+        private fun formatPackageNameForSpeech(packageName: String): String {
+            val parts = packageName.split('.').filter {
+                it.isNotBlank() && it !in setOf("com", "org", "net", "android", "google", "app")
+            }
+            return parts.lastOrNull()?.replace('_', ' ') ?: packageName
+        }
     }
 }

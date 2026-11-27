@@ -14,7 +14,8 @@ data class AgentSettings(
     val proxyIp: String = "",
     val proxyPort: String = "",
     val modelName: String = DEFAULT_MODEL_NAME,
-    val systemPrompt: String = DEFAULT_SYSTEM_PROMPT
+    val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
+    val ttsEnabled: Boolean = true
 ) {
     val hasValidProxy: Boolean
         get() {
@@ -81,7 +82,8 @@ class SecurePreferencesManager(context: Context) {
         proxyIp: String,
         proxyPort: String,
         systemPrompt: String,
-        modelName: String = AgentSettings.DEFAULT_MODEL_NAME
+        modelName: String = AgentSettings.DEFAULT_MODEL_NAME,
+        ttsEnabled: Boolean = _settingsFlow.value.ttsEnabled
     ) {
         val cleanKey = groqApiKey.trim()
         val cleanIp = proxyIp.trim()
@@ -95,6 +97,7 @@ class SecurePreferencesManager(context: Context) {
             .putString(KEY_PROXY_PORT, cleanPort)
             .putString(KEY_MODEL_NAME, cleanModel)
             .putString(KEY_SYSTEM_PROMPT, cleanPrompt)
+            .putBoolean(KEY_TTS_ENABLED, ttsEnabled)
             .apply()
 
         _settingsFlow.value = AgentSettings(
@@ -102,8 +105,14 @@ class SecurePreferencesManager(context: Context) {
             proxyIp = cleanIp,
             proxyPort = cleanPort,
             modelName = cleanModel,
-            systemPrompt = cleanPrompt
+            systemPrompt = cleanPrompt,
+            ttsEnabled = ttsEnabled
         )
+    }
+
+    fun setTtsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TTS_ENABLED, enabled).apply()
+        _settingsFlow.value = _settingsFlow.value.copy(ttsEnabled = enabled)
     }
 
     private fun loadSettings(): AgentSettings {
@@ -114,7 +123,8 @@ class SecurePreferencesManager(context: Context) {
             modelName = prefs.getString(KEY_MODEL_NAME, AgentSettings.DEFAULT_MODEL_NAME)
                 ?: AgentSettings.DEFAULT_MODEL_NAME,
             systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, AgentSettings.DEFAULT_SYSTEM_PROMPT)
-                ?: AgentSettings.DEFAULT_SYSTEM_PROMPT
+                ?: AgentSettings.DEFAULT_SYSTEM_PROMPT,
+            ttsEnabled = prefs.getBoolean(KEY_TTS_ENABLED, true)
         )
     }
 
@@ -127,5 +137,6 @@ class SecurePreferencesManager(context: Context) {
         private const val KEY_PROXY_PORT = "proxy_port"
         private const val KEY_MODEL_NAME = "model_name"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
+        private const val KEY_TTS_ENABLED = "tts_enabled"
     }
 }

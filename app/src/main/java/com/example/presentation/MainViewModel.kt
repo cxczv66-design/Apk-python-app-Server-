@@ -21,6 +21,7 @@ import com.example.service.ShizukuManager
 import com.example.service.ShizukuState
 import com.example.service.TelemetryBus
 import com.example.service.TelemetryLogEntry
+import com.example.service.VoiceFeedbackManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,14 +59,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val database = AppDatabase.getInstance(appContext)
     private val networkModule = NetworkModule(preferencesManager)
     private val webSearchEngine = WebSearchEngine(networkModule)
+    val voiceFeedbackManager = VoiceFeedbackManager(appContext, preferencesManager)
     val shizukuManager = ShizukuManager(appContext)
-    private val actionExecutor = ActionExecutor(shizukuManager)
+    private val actionExecutor = ActionExecutor(shizukuManager, voiceFeedbackManager)
     private val repository = AIAgentRepository(
         chatDao = database.chatDao(),
         preferencesManager = preferencesManager,
         networkModule = networkModule,
         webSearchEngine = webSearchEngine,
-        actionExecutor = actionExecutor
+        actionExecutor = actionExecutor,
+        voiceFeedbackManager = voiceFeedbackManager
     )
 
     private val _isEntityRunning = MutableStateFlow(false)
@@ -129,6 +132,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         TelemetryBus.logInfo("CORE", "The Hive Mind neural kernel initialized")
+        voiceFeedbackManager.initialize()
         shizukuManager.initialize()
         refreshSystemPermissions()
         observeAccessibilityStream()
@@ -195,6 +199,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isEntityRunning.value = true
         _currentStatus.value = "ENGAGING NEURAL LOOP"
         TelemetryBus.logAction("CORE", "START ENTITY :: Objective = \"$objective\"")
+        voiceFeedbackManager.speakStatus("Hive Mind entity engaged.", flushQueue = true)
 
         try {
             HiveForegroundService.start(appContext, "Autonomous Loop: ${objective.take(40)}")
@@ -205,8 +210,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         entityLoopJob?.cancel()
         entityLoopJob = agentLoopScope.launch {
             var cycle = 1
+            var lastDispatchedScreen: String? = null
+            var staticPollCount = 0
             try {
                 while (isActive && _isEntityRunning.value) {
+                    val liveScreen = EntityAccessibilityService.refreshScreenSnapshot()
+                    val previousScreen = lastDispatchedScreen
+                    if (cycle > 1 && previousScreen != null &&
+                        !EntityAccessibilityService.hasSignificantScreenChange(previousScreen, liveScreen)
+                    ) {
+                        staticPollCount++
+                        TelemetryBus.logInfo(
+                            "SYS",
+                            "Screen unchanged (<=5% diff). Skipping Groq request ($staticPollCount/$MAX_UNCHANGED_SCREEN_POLLS)."
+                        )
+                        if (staticPollCount >= MAX_UNCHANGED_SCREEN_POLLS) {
+                            TelemetryBus.logInfo("CORE", "Screen remained static; entering standby to conserve API quota")
+                            break
+                        }
+                        _currentStatus.value = "SCREEN STATIC — WAITING 4S…"
+                        delay(BASE_LOOP_DELAY_MS)
+                        continue
+                    }
+
+                    staticPollCount = 0
+                    lastDispatchedScreen = liveScreen
+
                     val prompt = if (cycle == 1) {
                         objective
                     } else {
@@ -221,10 +250,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     when (result) {
                         is ReasoningResult.Success -> {
+                            lastDispatchedScreen = EntityAccessibilityService.latestScreenText.value
                             _currentStatus.value = "CYCLE $cycle COMPLETE"
-                            if (result.reply.contains("[STANDBY]", ignoreCase = true) ||
+                            val settled = result.reply.contains("[STANDBY]", ignoreCase = true) ||
                                 result.actionsExecuted.isEmpty()
-                            ) {
+                            if (settled || result.actionsExecuted.isNotEmpty()) {
+                                voiceFeedbackManager.speakStatus(result.reply)
+                            }
+                            if (settled) {
                                 TelemetryBus.logInfo("CORE", "Objective settled after cycle $cycle; entering standby")
                                 break
                             }
@@ -233,6 +266,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         is ReasoningResult.Failure -> {
                             _currentStatus.value = "ERROR: ${result.errorMessage.take(48)}"
                             _statusBannerMessage.value = result.errorMessage
+                            voiceFeedbackManager.speakStatus("Entity error encountered.", flushQueue = true)
                             break
                         }
                     }
@@ -242,14 +276,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         TelemetryBus.logWarn("CORE", "Autonomous cycle cap ($MAX_AUTONOMOUS_CYCLES) reached")
                         break
                     }
-                    _currentStatus.value = "OBSERVING SCREEN…"
-                    delay(2000)
+                    _currentStatus.value = "OBSERVING SCREEN (4S)…"
+                    delay(BASE_LOOP_DELAY_MS)
                 }
             } catch (e: CancellationException) {
                 TelemetryBus.logWarn("CORE", "Entity loop cancelled: ${e.message ?: "stopped"}")
             } finally {
                 _isEntityRunning.value = false
-                if (_currentStatus.value.startsWith("CYCLE") || _currentStatus.value == "OBSERVING SCREEN…") {
+                if (_currentStatus.value.startsWith("CYCLE") ||
+                    _currentStatus.value.startsWith("OBSERVING SCREEN") ||
+                    _currentStatus.value.startsWith("SCREEN STATIC")
+                ) {
                     _currentStatus.value = "STANDBY"
                 }
                 HiveForegroundService.stop(appContext)
@@ -263,6 +300,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isEntityRunning.value = false
         _currentStatus.value = "TERMINATED"
         HiveForegroundService.stop(appContext)
+        voiceFeedbackManager.speakStatus("Entity terminated.", flushQueue = true)
         TelemetryBus.logWarn("CORE", "Entity terminated by operator")
     }
 
@@ -280,10 +318,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             when (result) {
                 is ReasoningResult.Success -> {
                     _currentStatus.value = "DIRECTIVE COMPLETE"
+                    voiceFeedbackManager.speakStatus(result.reply)
                 }
                 is ReasoningResult.Failure -> {
                     _currentStatus.value = "ERROR"
                     _statusBannerMessage.value = result.errorMessage
+                    voiceFeedbackManager.speakStatus("Directive failed.", flushQueue = true)
                 }
             }
         }
@@ -352,6 +392,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setTtsEnabled(enabled: Boolean) {
+        preferencesManager.setTtsEnabled(enabled)
+        if (!enabled) {
+            voiceFeedbackManager.stop()
+            TelemetryBus.logInfo("TTS", "Voice briefings muted by operator")
+        } else {
+            TelemetryBus.logInfo("TTS", "Voice briefings enabled")
+            voiceFeedbackManager.speakStatus("Voice telemetry active.", flushQueue = true)
+        }
+    }
+
+    fun testVoiceFeedback() {
+        if (!preferencesManager.getSettings().ttsEnabled) {
+            preferencesManager.setTtsEnabled(true)
+        }
+        voiceFeedbackManager.speakStatus(
+            "The Hive Mind voice telemetry is online and ready.",
+            flushQueue = true
+        )
+    }
+
     fun clearLogs() {
         TelemetryBus.clear()
         TelemetryBus.logInfo("CORE", "Telemetry buffer cleared")
@@ -361,9 +422,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         entityLoopJob?.cancel()
         shizukuManager.release()
+        voiceFeedbackManager.shutdown()
     }
 
     companion object {
         private const val MAX_AUTONOMOUS_CYCLES = 8
+        private const val BASE_LOOP_DELAY_MS = 4_000L
+        private const val MAX_UNCHANGED_SCREEN_POLLS = 3
     }
 }

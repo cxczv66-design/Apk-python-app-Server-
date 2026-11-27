@@ -4,7 +4,9 @@ import com.example.data.local.AgentSettings
 import com.example.data.local.ChatDao
 import com.example.data.local.ChatMessage
 import com.example.data.local.SecurePreferencesManager
+import com.example.data.remote.GroqApi
 import com.example.data.remote.GroqChatRequest
+import com.example.data.remote.GroqChatResponse
 import com.example.data.remote.GroqErrorEnvelope
 import com.example.data.remote.GroqMessage
 import com.example.data.remote.GroqTool
@@ -15,8 +17,10 @@ import com.example.data.remote.WebSearchEngine
 import com.example.service.ActionExecutor
 import com.example.service.EntityAccessibilityService
 import com.example.service.TelemetryBus
+import com.example.service.VoiceFeedbackManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -28,6 +32,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import retrofit2.Response
 
 sealed class ReasoningResult {
     data class Success(val reply: String, val actionsExecuted: List<String>) : ReasoningResult()
@@ -39,9 +44,14 @@ class AIAgentRepository(
     private val preferencesManager: SecurePreferencesManager,
     private val networkModule: NetworkModule,
     private val webSearchEngine: WebSearchEngine,
-    private val actionExecutor: ActionExecutor
+    private val actionExecutor: ActionExecutor,
+    private val voiceFeedbackManager: VoiceFeedbackManager? = null,
+    private val rateLimitCooldownMs: Long = RATE_LIMIT_COOLDOWN_MS
 ) {
     private val json: Json = networkModule.json
+
+    @Volatile
+    private var lastSentScreenSnapshot: String? = null
 
     val allMessages: Flow<List<ChatMessage>> = chatDao.observeAllMessages()
 
@@ -71,16 +81,31 @@ class AIAgentRepository(
             onStatusUpdate("Loading neural memory…")
             val history = chatDao.getLastMessages(limit = 20)
 
-            val screenSnapshot = if (includeScreenContext) {
+            val rawSnapshot = if (includeScreenContext) {
                 EntityAccessibilityService.latestScreenText.value.take(1500)
             } else {
                 ""
             }
 
-            val augmentedUserPrompt = if (screenSnapshot.isNotBlank()) {
-                "$cleanInput\n\n[CURRENT DEVICE SCREEN SNAPSHOT]\n$screenSnapshot"
-            } else {
-                cleanInput
+            val previousSnapshot = lastSentScreenSnapshot
+            val hasSignificantChange = rawSnapshot.isNotBlank() && (
+                previousSnapshot == null ||
+                    EntityAccessibilityService.hasSignificantScreenChange(previousSnapshot, rawSnapshot)
+                )
+
+            val augmentedUserPrompt = when {
+                rawSnapshot.isBlank() -> cleanInput
+                hasSignificantChange -> {
+                    lastSentScreenSnapshot = rawSnapshot
+                    "$cleanInput\n\n[CURRENT DEVICE SCREEN SNAPSHOT]\n$rawSnapshot"
+                }
+                else -> {
+                    TelemetryBus.logInfo(
+                        "SYS",
+                        "Screen change <= 5%; skipping duplicate screen snapshot to conserve API quota."
+                    )
+                    "$cleanInput\n\n[SCREEN UNCHANGED — <=5% difference from last turn; omitted]"
+                }
             }
 
             chatDao.insertMessage(
@@ -126,7 +151,7 @@ class AIAgentRepository(
             val executedActions = mutableListOf<String>()
             var finalAssistantText = ""
             var activeModel = settings.modelName.ifBlank { AgentSettings.DEFAULT_MODEL_NAME }
-            var lastActionWasLaunch = false
+            var lastActionWasLaunchOrSwipe = false
 
             for (iteration in 1..MAX_TOOL_ITERATIONS) {
                 onStatusUpdate("Reasoning (cycle $iteration)…")
@@ -142,9 +167,11 @@ class AIAgentRepository(
                 )
 
                 val api = networkModule.getGroqApi()
-                var response = api.createChatCompletion(
+                var response = executeGroqWithRateLimitRetry(
+                    api = api,
                     authorization = "Bearer ${settings.groqApiKey}",
-                    request = request
+                    request = request,
+                    onStatusUpdate = onStatusUpdate
                 )
 
                 // If HTTP 400 occurs, parse error.message and optionally retry once with robust fallback model
@@ -161,9 +188,11 @@ class AIAgentRepository(
                         )
                         activeModel = FALLBACK_TOOL_MODEL
                         val fallbackRequest = request.copy(model = activeModel)
-                        response = api.createChatCompletion(
+                        response = executeGroqWithRateLimitRetry(
+                            api = api,
                             authorization = "Bearer ${settings.groqApiKey}",
-                            request = fallbackRequest
+                            request = fallbackRequest,
+                            onStatusUpdate = onStatusUpdate
                         )
                     } else {
                         val fullError = "Groq HTTP ${response.code()}: $errorDetail"
@@ -204,21 +233,46 @@ class AIAgentRepository(
 
                     for (toolCall in normalizedToolCalls) {
                         onStatusUpdate("Executing tool: ${toolCall.function.name}…")
-                        val isLaunchCall = toolCall.function.name == "device_action" &&
-                            toolCall.function.arguments.contains("\"launch_app\"", ignoreCase = true)
+                        val isLaunchOrSwipe = toolCall.function.name == "device_action" && (
+                            toolCall.function.arguments.contains("\"launch_app\"", ignoreCase = true) ||
+                                toolCall.function.arguments.contains("\"shizuku_swipe\"", ignoreCase = true) ||
+                                toolCall.function.arguments.contains("\"swipe\"", ignoreCase = true)
+                            )
 
-                        val toolResult = if (lastActionWasLaunch &&
+                        val toolResult = if (lastActionWasLaunchOrSwipe &&
                             toolCall.function.name == "device_action" &&
                             toolCall.function.arguments.contains("\"read_screen\"", ignoreCase = true)
                         ) {
-                            TelemetryBus.logInfo("TOOL", "Skipped redundant read_screen immediately after launch_app")
+                            TelemetryBus.logInfo("TOOL", "Skipped redundant read_screen immediately after launch/swipe")
                             val settled = EntityAccessibilityService.refreshScreenSnapshot().take(1500)
-                            "App launch already waited 2500ms for the new screen to load. Current settled UI:\n$settled"
+                            val prev = lastSentScreenSnapshot
+                            if (prev != null && !EntityAccessibilityService.hasSignificantScreenChange(prev, settled)) {
+                                "Screen settled with <=5% change since last snapshot."
+                            } else {
+                                lastSentScreenSnapshot = settled
+                                "Action already waited for the new screen to settle. Current UI:\n$settled"
+                            }
                         } else {
-                            executeToolCall(toolCall)
+                            val rawResult = executeToolCall(toolCall)
+                            if (toolCall.function.name == "device_action" &&
+                                toolCall.function.arguments.contains("\"read_screen\"", ignoreCase = true)
+                            ) {
+                                val prev = lastSentScreenSnapshot
+                                if (prev != null && !EntityAccessibilityService.hasSignificantScreenChange(prev, rawResult)) {
+                                    TelemetryBus.logInfo("SYS", "read_screen delta <= 5%; suppressing duplicate screen payload")
+                                    "[SCREEN UNCHANGED — <=5% difference from previous snapshot]"
+                                } else {
+                                    lastSentScreenSnapshot = rawResult.take(1500)
+                                    rawResult
+                                }
+                            } else {
+                                rawResult
+                            }
                         }
 
-                        lastActionWasLaunch = isLaunchCall && !toolResult.startsWith("Launch failed", ignoreCase = true)
+                        lastActionWasLaunchOrSwipe = isLaunchOrSwipe &&
+                            !toolResult.startsWith("Launch failed", ignoreCase = true) &&
+                            !toolResult.startsWith("Swipe failed", ignoreCase = true)
                         executedActions.add("${toolCall.function.name}: ${toolResult.take(120)}")
 
                         chatDao.insertMessage(
@@ -283,6 +337,29 @@ class AIAgentRepository(
         }
     }
 
+    private suspend fun executeGroqWithRateLimitRetry(
+        api: GroqApi,
+        authorization: String,
+        request: GroqChatRequest,
+        onStatusUpdate: (String) -> Unit
+    ): Response<GroqChatResponse> {
+        var attempt = 0
+        while (true) {
+            val response = api.createChatCompletion(
+                authorization = authorization,
+                request = request
+            )
+            if (response.code() != 429 || attempt >= MAX_RATE_LIMIT_RETRIES) {
+                return response
+            }
+            attempt++
+            TelemetryBus.logWarn("SYS", "Rate limit hit. Cooling down for 15 seconds...")
+            voiceFeedbackManager?.speakStatus("Rate limit reached. Cooling down for 15 seconds.")
+            onStatusUpdate("Rate limit hit — cooling down 15s…")
+            delay(rateLimitCooldownMs)
+        }
+    }
+
     private fun parseGroqErrorMessage(rawError: String, fallbackStatusMsg: String): String {
         if (rawError.isBlank()) return fallbackStatusMsg
         return try {
@@ -310,6 +387,9 @@ class AIAgentRepository(
                     val argsObj = json.parseToJsonElement(rawArgs).jsonObject
                     val query = argsObj["query"]?.jsonPrimitive?.content.orEmpty()
                     TelemetryBus.logAction("TOOL", "search_web(query=\"$query\")")
+                    if (query.isNotBlank()) {
+                        voiceFeedbackManager?.speakStatus("Searching web for $query.")
+                    }
                     webSearchEngine.search(query)
                 }
 
@@ -389,5 +469,7 @@ class AIAgentRepository(
     companion object {
         private const val MAX_TOOL_ITERATIONS = 6
         private const val FALLBACK_TOOL_MODEL = "openai/gpt-oss-20b"
+        const val RATE_LIMIT_COOLDOWN_MS = 15_000L
+        private const val MAX_RATE_LIMIT_RETRIES = 3
     }
 }

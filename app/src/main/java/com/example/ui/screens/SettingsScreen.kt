@@ -33,10 +33,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -46,6 +48,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -93,6 +97,8 @@ fun SettingsScreen(
     onRequestShizuku: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onOpenOverlay: () -> Unit,
+    onToggleTts: (Boolean) -> Unit = {},
+    onTestVoice: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val settings = uiState.settings
@@ -356,7 +362,86 @@ fun SettingsScreen(
                 }
             }
 
-            CyberStaggeredReveal(delayMillis = 190) {
+            // Voice Telemetry (TTS) Panel
+            CyberStaggeredReveal(delayMillis = 175) {
+                CyberPanel(
+                    accentColor = if (settings.ttsEnabled) NeonCyan.copy(alpha = 0.5f) else CyberBorder,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (settings.ttsEnabled) {
+                                    Icons.Filled.RecordVoiceOver
+                                } else {
+                                    Icons.Filled.VolumeOff
+                                },
+                                contentDescription = null,
+                                tint = if (settings.ttsEnabled) NeonCyan else CyberTextSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = stringResource(R.string.label_tts_enabled),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (settings.ttsEnabled) NeonCyan else CyberTextPrimary
+                                )
+                                Text(
+                                    text = stringResource(R.string.desc_tts_enabled),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CyberTextSecondary
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(12.dp))
+
+                        Switch(
+                            checked = settings.ttsEnabled,
+                            onCheckedChange = onToggleTts,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = CyberVoid,
+                                checkedTrackColor = NeonCyan,
+                                uncheckedThumbColor = CyberTextSecondary,
+                                uncheckedTrackColor = CyberBorder
+                            ),
+                            modifier = Modifier.testTag("tts_enabled_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = onTestVoice,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("test_voice_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.RecordVoiceOver,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.action_test_voice),
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+
+            CyberStaggeredReveal(delayMillis = 195) {
                 Button(
                     onClick = {
                         onSaveSettings(apiKey, proxyIp, proxyPort, systemPrompt, modelName)

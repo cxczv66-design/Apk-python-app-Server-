@@ -4,6 +4,7 @@ import com.example.data.local.SecurePreferencesManager
 import com.example.service.TelemetryBus
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -14,7 +15,8 @@ import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 class NetworkModule(
-    private val preferencesManager: SecurePreferencesManager
+    private val preferencesManager: SecurePreferencesManager,
+    private val extraInterceptor: Interceptor? = null
 ) {
     @OptIn(ExperimentalSerializationApi::class)
     val json: Json = Json {
@@ -60,6 +62,10 @@ class NetworkModule(
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
             .addInterceptor(loggingInterceptor)
+
+        if (extraInterceptor != null) {
+            builder.addInterceptor(extraInterceptor)
+        }
 
         if (desiredKey.ip.isNotEmpty() && desiredKey.port != null) {
             val proxy = Proxy(

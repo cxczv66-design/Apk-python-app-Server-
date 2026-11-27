@@ -46,7 +46,7 @@ class EntityAccessibilityService : AccessibilityService() {
         TelemetryBus.logWarn("ACCESS", "EntityAccessibilityService disconnected")
     }
 
-    fun captureAndEmitScreenText(): String {
+    fun captureAndEmitScreenText(forceEmit: Boolean = false): String {
         val root = try {
             rootInActiveWindow
         } catch (e: Exception) {
@@ -64,10 +64,17 @@ class EntityAccessibilityService : AccessibilityService() {
         collectNodeDescriptions(root, depth = 0, nodeCounter = count, out = builder)
 
         val snapshot = builder.toString().trim()
-        if (snapshot.isNotEmpty()) {
-            _latestScreenText.value = snapshot
-            _screenTextFlow.tryEmit(snapshot)
+        if (snapshot.isEmpty()) {
+            return _latestScreenText.value
         }
+
+        val previous = _latestScreenText.value
+        if (!forceEmit && previous.isNotEmpty() && !hasSignificantScreenChange(previous, snapshot)) {
+            return previous
+        }
+
+        _latestScreenText.value = snapshot
+        _screenTextFlow.tryEmit(snapshot)
         return snapshot
     }
 
@@ -179,6 +186,7 @@ class EntityAccessibilityService : AccessibilityService() {
     companion object {
         private const val MAX_TREE_DEPTH = 16
         private const val MAX_NODES = 120
+        const val SIGNIFICANT_CHANGE_THRESHOLD = 0.05
 
         @Volatile
         private var instanceRef: WeakReference<EntityAccessibilityService>? = null
@@ -195,6 +203,51 @@ class EntityAccessibilityService : AccessibilityService() {
 
         private val _latestScreenText = MutableStateFlow("")
         val latestScreenText: StateFlow<String> = _latestScreenText.asStateFlow()
+
+        fun calculateScreenDifferenceRatio(previous: String, current: String): Double {
+            if (previous == current) return 0.0
+            if (previous.isBlank() || current.isBlank()) return 1.0
+
+            val prevLines = previous.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val currLines = current.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val maxLineCount = maxOf(prevLines.size, currLines.size).coerceAtLeast(1)
+
+            val prevCounts = HashMap<String, Int>(prevLines.size)
+            for (line in prevLines) {
+                prevCounts[line] = (prevCounts[line] ?: 0) + 1
+            }
+
+            var matchedLines = 0
+            for (line in currLines) {
+                val remaining = prevCounts[line] ?: 0
+                if (remaining > 0) {
+                    matchedLines++
+                    prevCounts[line] = remaining - 1
+                }
+            }
+
+            val lineDiffRatio = 1.0 - (matchedLines.toDouble() / maxLineCount.toDouble())
+            if (maxLineCount >= 4) {
+                return lineDiffRatio
+            }
+
+            val maxLen = maxOf(previous.length, current.length).coerceAtLeast(1)
+            var mismatches = kotlin.math.abs(previous.length - current.length)
+            val minLen = minOf(previous.length, current.length)
+            for (i in 0 until minLen) {
+                if (previous[i] != current[i]) mismatches++
+            }
+            val charDiffRatio = mismatches.toDouble() / maxLen.toDouble()
+            return maxOf(lineDiffRatio, charDiffRatio)
+        }
+
+        fun hasSignificantScreenChange(
+            previous: String,
+            current: String,
+            minDiffRatio: Double = SIGNIFICANT_CHANGE_THRESHOLD
+        ): Boolean {
+            return calculateScreenDifferenceRatio(previous, current) > minDiffRatio
+        }
 
         fun injectText(text: String): Boolean {
             val service = instanceRef?.get()
@@ -224,8 +277,8 @@ class EntityAccessibilityService : AccessibilityService() {
             return ok
         }
 
-        fun refreshScreenSnapshot(): String {
-            return instanceRef?.get()?.captureAndEmitScreenText()
+        fun refreshScreenSnapshot(forceEmit: Boolean = false): String {
+            return instanceRef?.get()?.captureAndEmitScreenText(forceEmit = forceEmit)
                 ?: _latestScreenText.value.ifEmpty { "AccessibilityService not connected." }
         }
 

@@ -22,6 +22,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import java.net.InetSocketAddress
 import java.net.Proxy
 
@@ -104,6 +106,7 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("nav_tab_settings").performClick()
         composeRule.onNodeWithTag("groq_api_key_input").assertIsDisplayed()
         composeRule.onNodeWithTag("proxy_ip_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("tts_enabled_switch").assertIsDisplayed()
 
         composeRule.onNodeWithTag("nav_tab_memory").performClick()
         composeRule.onNodeWithTag("memory_directive_input").assertIsDisplayed()
@@ -174,5 +177,132 @@ class ExampleRobolectricTest {
         val userMsg = messagesArr[1] as kotlinx.serialization.json.JsonObject
         org.junit.Assert.assertFalse(userMsg.containsKey("tool_calls"))
         org.junit.Assert.assertFalse(userMsg.containsKey("tool_call_id"))
+    }
+
+    @Test
+    fun `accessibility screen change detector requires more than 5 percent diff`() {
+        val baseLines = (1..25).joinToString("\n") { "[TAP] \"Item $it\" @(200,${100 + it * 40})" }
+        val minorChange = baseLines.replace("Item 1\"", "Item 1B\"") // 1/25 = 4% <= 5%
+        val majorChange = baseLines
+            .replace("Item 1\"", "Item 1B\"")
+            .replace("Item 2\"", "Item 2B\"") // 2/25 = 8% > 5%
+
+        org.junit.Assert.assertFalse(
+            com.example.service.EntityAccessibilityService.hasSignificantScreenChange(baseLines, baseLines)
+        )
+        org.junit.Assert.assertFalse(
+            com.example.service.EntityAccessibilityService.hasSignificantScreenChange(baseLines, minorChange)
+        )
+        org.junit.Assert.assertTrue(
+            com.example.service.EntityAccessibilityService.hasSignificantScreenChange(baseLines, majorChange)
+        )
+    }
+
+    @Test
+    fun `repository retries gracefully on HTTP 429 and logs SYS cooldown`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = SecurePreferencesManager(context)
+        prefs.saveSettings(
+            groqApiKey = "gsk_test_429",
+            proxyIp = "",
+            proxyPort = "",
+            systemPrompt = "You are a helpful agent.",
+            modelName = "llama-3.3-70b-versatile"
+        )
+
+        var callCount = 0
+        val mock429Interceptor = okhttp3.Interceptor { chain ->
+            callCount++
+            if (callCount == 1) {
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(429)
+                    .message("Too Many Requests")
+                    .body(
+                        """{"error":{"message":"Rate limit reached"}}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            } else {
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":"[STANDBY] Recovered after 429"},"finish_reason":"stop"}]}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+        }
+
+        val networkModule = NetworkModule(prefs, extraInterceptor = mock429Interceptor)
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.data.local.AppDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        val shizuku = com.example.service.ShizukuManager(context)
+        val executor = com.example.service.ActionExecutor(shizuku)
+        val repo = com.example.domain.repository.AIAgentRepository(
+            chatDao = db.chatDao(),
+            preferencesManager = prefs,
+            networkModule = networkModule,
+            webSearchEngine = com.example.data.remote.WebSearchEngine(networkModule),
+            actionExecutor = executor,
+            rateLimitCooldownMs = 10L
+        )
+
+        com.example.service.TelemetryBus.clear()
+        val result = kotlinx.coroutines.runBlocking {
+            repo.runReasoningLoop("Check status", includeScreenContext = false)
+        }
+        db.close()
+
+        assertEquals(2, callCount)
+        org.junit.Assert.assertTrue(result is com.example.domain.repository.ReasoningResult.Success)
+        assertEquals(
+            "[STANDBY] Recovered after 429",
+            (result as com.example.domain.repository.ReasoningResult.Success).reply
+        )
+        org.junit.Assert.assertTrue(
+            com.example.service.TelemetryBus.logs.value.any {
+                it.tag == "SYS" && it.message.contains("Rate limit hit. Cooling down for 15 seconds...")
+            }
+        )
+    }
+
+    @Test
+    fun `voice feedback manager sanitizes status updates and respects mute preference`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = SecurePreferencesManager(context)
+        val spokenList = mutableListOf<Pair<String, Boolean>>()
+
+        val sink = object : com.example.service.TtsSpeechSink {
+            override fun speak(utterance: String, flushQueue: Boolean) {
+                spokenList.add(utterance to flushQueue)
+            }
+
+            override fun stop() {}
+            override fun shutdown() {}
+        }
+
+        val voiceManager = com.example.service.VoiceFeedbackManager(context, prefs, customSink = sink)
+        voiceManager.initialize()
+
+        prefs.setTtsEnabled(true)
+        voiceManager.speakStatus(
+            "[STANDBY] Task complete. {\"action\": \"read_screen\"} See https://example.com [UPDATED SCREEN SNAPSHOT]\nextra",
+            flushQueue = true
+        )
+        assertEquals(1, spokenList.size)
+        assertEquals("Task complete. See", spokenList[0].first)
+        assertEquals(true, spokenList[0].second)
+
+        prefs.setTtsEnabled(false)
+        voiceManager.speakStatus("Should not speak while muted")
+        assertEquals(1, spokenList.size)
     }
 }

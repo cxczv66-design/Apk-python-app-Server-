@@ -26,6 +26,9 @@
     <string name="label_proxy_port">Proxy Port (Optional)</string>
     <string name="label_model_id">Groq Model ID</string>
     <string name="label_system_prompt">System Prompt (Entity Personality)</string>
+    <string name="label_tts_enabled">Voice Status Briefings (TTS)</string>
+    <string name="desc_tts_enabled">Speak audible updates after launching apps, web searches, swipes, and task completion.</string>
+    <string name="action_test_voice">Test Voice</string>
 
     <string name="empty_logs">Telemetry stream idle. Configure Groq API key and initialize Entity to observe live neural trace.</string>
     <string name="empty_memory">Neural memory banks empty. Transmit a directive or launch the autonomous entity loop.</string>
