@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
+import java.security.MessageDigest
 
 class EntityAccessibilityService : AccessibilityService() {
 
@@ -247,6 +248,23 @@ class EntityAccessibilityService : AccessibilityService() {
             minDiffRatio: Double = SIGNIFICANT_CHANGE_THRESHOLD
         ): Boolean {
             return calculateScreenDifferenceRatio(previous, current) > minDiffRatio
+        }
+
+        fun computeScreenMd5(snapshot: String): String {
+            val normalized = snapshot.trim()
+            if (normalized.isEmpty()) return ""
+            val digest = MessageDigest.getInstance("MD5").digest(normalized.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                sb.append(String.format("%02x", b))
+            }
+            return sb.toString()
+        }
+
+        fun hasScreenHashChanged(previousMd5: String?, currentSnapshot: String): Boolean {
+            if (previousMd5.isNullOrBlank()) return true
+            val currentMd5 = computeScreenMd5(currentSnapshot)
+            return currentMd5.isNotEmpty() && currentMd5 != previousMd5
         }
 
         fun injectText(text: String): Boolean {

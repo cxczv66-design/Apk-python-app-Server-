@@ -269,7 +269,7 @@ class ExampleRobolectricTest {
         )
         org.junit.Assert.assertTrue(
             com.example.service.TelemetryBus.logs.value.any {
-                it.tag == "SYS" && it.message.contains("Rate limit hit. Cooling down for 15 seconds...")
+                it.tag == "SYS" && it.message.contains("Rate limit hit. Cooling down for ")
             }
         )
     }
@@ -304,5 +304,108 @@ class ExampleRobolectricTest {
         prefs.setTtsEnabled(false)
         voiceManager.speakStatus("Should not speak while muted")
         assertEquals(1, spokenList.size)
+    }
+
+    @Test
+    fun `action executor parses batch json arrays and wrapper objects`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val executor = com.example.service.ActionExecutor(com.example.service.ShizukuManager(context))
+
+        val arrayPayloads = executor.parseActionPayloads(
+            """[{"action": "tap", "x": 500, "y": 1000}, {"action": "type_text", "text": "Hello"}]"""
+        )
+        assertEquals(2, arrayPayloads.size)
+        assertEquals("tap", arrayPayloads[0].action)
+        assertEquals(500, arrayPayloads[0].x)
+        assertEquals("type_text", arrayPayloads[1].action)
+        assertEquals("Hello", arrayPayloads[1].text)
+
+        val wrapperPayloads = executor.parseActionPayloads(
+            """{"actions": [{"action": "shizuku_swipe", "x1": 100, "y1": 800, "x2": 100, "y2": 200}, {"action": "click_text", "text": "About phone"}]}"""
+        )
+        assertEquals(2, wrapperPayloads.size)
+        assertEquals("shizuku_swipe", wrapperPayloads[0].action)
+        assertEquals("click_text", wrapperPayloads[1].action)
+        assertEquals("About phone", wrapperPayloads[1].text)
+    }
+
+    @Test
+    fun `md5 screen hash detects identical vs changed snapshots`() {
+        val screenA = "ACTIVE_PACKAGE: com.android.settings\n[TAP] \"About phone\" @(500,1200)"
+        val screenB = "ACTIVE_PACKAGE: com.android.settings\n[TAP] \"Model\" @(500,900)"
+
+        val hashA = com.example.service.EntityAccessibilityService.computeScreenMd5(screenA)
+        org.junit.Assert.assertTrue(hashA.length == 32)
+        org.junit.Assert.assertFalse(
+            com.example.service.EntityAccessibilityService.hasScreenHashChanged(hashA, screenA)
+        )
+        org.junit.Assert.assertTrue(
+            com.example.service.EntityAccessibilityService.hasScreenHashChanged(hashA, screenB)
+        )
+    }
+
+    @Test
+    fun `repository applies exponential backoff on repeated HTTP 429 responses`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = SecurePreferencesManager(context)
+        prefs.saveSettings(
+            groqApiKey = "gsk_test_backoff",
+            proxyIp = "",
+            proxyPort = "",
+            systemPrompt = "You are a fast, fluid digital entity.",
+            modelName = "llama-3.3-70b-versatile"
+        )
+
+        var callCount = 0
+        val interceptor = okhttp3.Interceptor { chain ->
+            callCount++
+            if (callCount <= 2) {
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(429)
+                    .message("Too Many Requests")
+                    .body(
+                        """{"error":{"message":"Rate limit reached"}}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            } else {
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"id":"chatcmpl-backoff","choices":[{"index":0,"message":{"role":"assistant","content":"[STANDBY] Backoff recovered"},"finish_reason":"stop"}]}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+        }
+
+        val networkModule = NetworkModule(prefs, extraInterceptor = interceptor)
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.data.local.AppDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        val shizuku = com.example.service.ShizukuManager(context)
+        val repo = com.example.domain.repository.AIAgentRepository(
+            chatDao = db.chatDao(),
+            preferencesManager = prefs,
+            networkModule = networkModule,
+            webSearchEngine = com.example.data.remote.WebSearchEngine(networkModule),
+            actionExecutor = com.example.service.ActionExecutor(shizuku),
+            rateLimitCooldownMs = 15_000L / 1000L // 15ms base -> 15ms, 30ms
+        )
+
+        val result = kotlinx.coroutines.runBlocking {
+            repo.runReasoningLoop("Verify backoff", includeScreenContext = false)
+        }
+        db.close()
+
+        assertEquals(3, callCount)
+        org.junit.Assert.assertTrue(result is com.example.domain.repository.ReasoningResult.Success)
     }
 }

@@ -210,50 +210,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         entityLoopJob?.cancel()
         entityLoopJob = agentLoopScope.launch {
             var cycle = 1
-            var lastDispatchedScreen: String? = null
+            var lastDispatchedScreenMd5: String? = null
             var staticPollCount = 0
             try {
                 while (isActive && _isEntityRunning.value) {
                     val liveScreen = EntityAccessibilityService.refreshScreenSnapshot()
-                    val previousScreen = lastDispatchedScreen
-                    if (cycle > 1 && previousScreen != null &&
-                        !EntityAccessibilityService.hasSignificantScreenChange(previousScreen, liveScreen)
-                    ) {
+                    val liveMd5 = EntityAccessibilityService.computeScreenMd5(liveScreen)
+                    val previousMd5 = lastDispatchedScreenMd5
+                    if (cycle > 1 && previousMd5 != null && liveMd5 == previousMd5) {
                         staticPollCount++
                         TelemetryBus.logInfo(
                             "SYS",
-                            "Screen unchanged (<=5% diff). Skipping Groq request ($staticPollCount/$MAX_UNCHANGED_SCREEN_POLLS)."
+                            "Screen MD5 unchanged ($liveMd5). Waiting ${SCREEN_RECHECK_DELAY_MS}ms ($staticPollCount/$MAX_UNCHANGED_SCREEN_POLLS)."
                         )
                         if (staticPollCount >= MAX_UNCHANGED_SCREEN_POLLS) {
                             TelemetryBus.logInfo("CORE", "Screen remained static; entering standby to conserve API quota")
                             break
                         }
-                        _currentStatus.value = "SCREEN STATIC — WAITING 4S…"
-                        delay(BASE_LOOP_DELAY_MS)
+                        _currentStatus.value = "SCREEN UNCHANGED — CHECKING (500ms)…"
+                        delay(SCREEN_RECHECK_DELAY_MS)
                         continue
                     }
 
                     staticPollCount = 0
-                    lastDispatchedScreen = liveScreen
+                    lastDispatchedScreenMd5 = liveMd5
 
                     val prompt = if (cycle == 1) {
                         objective
                     } else {
-                        "Continue autonomous monitoring for objective: \"$objective\". Check the latest screen snapshot; if the objective is complete or requires no action, respond clearly with [STANDBY] and summarize."
+                        "Continue autonomous monitoring for objective: \"$objective\". Check the latest screen snapshot; predict the next 2-3 actions as a JSON array or `actions` batch if needed, or respond with [STANDBY] if complete."
                     }
 
                     val result = repository.runReasoningLoop(
                         userInput = prompt,
                         includeScreenContext = true,
+                        skipIfScreenUnchanged = cycle > 1,
                         onStatusUpdate = { status -> _currentStatus.value = status }
                     )
 
                     when (result) {
                         is ReasoningResult.Success -> {
-                            lastDispatchedScreen = EntityAccessibilityService.latestScreenText.value
+                            lastDispatchedScreenMd5 = EntityAccessibilityService.computeScreenMd5(
+                                EntityAccessibilityService.latestScreenText.value
+                            )
                             _currentStatus.value = "CYCLE $cycle COMPLETE"
                             val settled = result.reply.contains("[STANDBY]", ignoreCase = true) ||
-                                result.actionsExecuted.isEmpty()
+                                (result.actionsExecuted.isEmpty() && !result.reply.startsWith("[SCREEN_UNCHANGED]"))
                             if (settled || result.actionsExecuted.isNotEmpty()) {
                                 voiceFeedbackManager.speakStatus(result.reply)
                             }
@@ -276,8 +278,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         TelemetryBus.logWarn("CORE", "Autonomous cycle cap ($MAX_AUTONOMOUS_CYCLES) reached")
                         break
                     }
-                    _currentStatus.value = "OBSERVING SCREEN (4S)…"
-                    delay(BASE_LOOP_DELAY_MS)
+                    _currentStatus.value = "OBSERVING SCREEN…"
+                    delay(SCREEN_RECHECK_DELAY_MS)
                 }
             } catch (e: CancellationException) {
                 TelemetryBus.logWarn("CORE", "Entity loop cancelled: ${e.message ?: "stopped"}")
@@ -285,7 +287,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _isEntityRunning.value = false
                 if (_currentStatus.value.startsWith("CYCLE") ||
                     _currentStatus.value.startsWith("OBSERVING SCREEN") ||
-                    _currentStatus.value.startsWith("SCREEN STATIC")
+                    _currentStatus.value.startsWith("SCREEN UNCHANGED")
                 ) {
                     _currentStatus.value = "STANDBY"
                 }
@@ -427,7 +429,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val MAX_AUTONOMOUS_CYCLES = 8
-        private const val BASE_LOOP_DELAY_MS = 4_000L
-        private const val MAX_UNCHANGED_SCREEN_POLLS = 3
+        private const val SCREEN_RECHECK_DELAY_MS = 500L
+        private const val MAX_UNCHANGED_SCREEN_POLLS = 8
     }
 }

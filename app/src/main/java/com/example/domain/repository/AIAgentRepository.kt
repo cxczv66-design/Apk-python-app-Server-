@@ -51,18 +51,20 @@ class AIAgentRepository(
     private val json: Json = networkModule.json
 
     @Volatile
-    private var lastSentScreenSnapshot: String? = null
+    private var lastSentScreenMd5: String? = null
 
     val allMessages: Flow<List<ChatMessage>> = chatDao.observeAllMessages()
 
     suspend fun clearMemory() = withContext(Dispatchers.IO) {
         chatDao.clearAllMessages()
+        lastSentScreenMd5 = null
         TelemetryBus.logInfo("MEMORY", "Room database memory purged")
     }
 
     suspend fun runReasoningLoop(
         userInput: String,
         includeScreenContext: Boolean = true,
+        skipIfScreenUnchanged: Boolean = false,
         onStatusUpdate: (String) -> Unit = {}
     ): ReasoningResult = withContext(Dispatchers.IO) {
         val settings = preferencesManager.getSettings()
@@ -78,33 +80,60 @@ class AIAgentRepository(
         }
 
         try {
-            onStatusUpdate("Loading neural memory…")
-            val history = chatDao.getLastMessages(limit = 20)
-
-            val rawSnapshot = if (includeScreenContext) {
-                EntityAccessibilityService.latestScreenText.value.take(1500)
+            var rawSnapshot = if (includeScreenContext) {
+                EntityAccessibilityService.refreshScreenSnapshot().take(1500)
             } else {
                 ""
             }
 
-            val previousSnapshot = lastSentScreenSnapshot
-            val hasSignificantChange = rawSnapshot.isNotBlank() && (
-                previousSnapshot == null ||
-                    EntityAccessibilityService.hasSignificantScreenChange(previousSnapshot, rawSnapshot)
-                )
+            if (skipIfScreenUnchanged && includeScreenContext && rawSnapshot.isNotBlank()) {
+                val prevMd5 = lastSentScreenMd5
+                var currentMd5 = EntityAccessibilityService.computeScreenMd5(rawSnapshot)
+                if (prevMd5 != null && currentMd5 == prevMd5) {
+                    TelemetryBus.logInfo(
+                        "SYS",
+                        "Screen MD5 unchanged ($currentMd5); waiting ${UNCHANGED_SCREEN_WAIT_MS}ms before re-checking..."
+                    )
+                    onStatusUpdate("Screen unchanged — waiting 500ms…")
+                    delay(UNCHANGED_SCREEN_WAIT_MS)
+                    rawSnapshot = EntityAccessibilityService.refreshScreenSnapshot().take(1500)
+                    currentMd5 = EntityAccessibilityService.computeScreenMd5(rawSnapshot)
+                    if (currentMd5 == prevMd5) {
+                        TelemetryBus.logInfo(
+                            "SYS",
+                            "Screen MD5 still unchanged ($currentMd5); skipping Groq API call to preserve quota."
+                        )
+                        return@withContext ReasoningResult.Success(
+                            reply = "[SCREEN_UNCHANGED] Waiting for screen change before dispatching next AI request.",
+                            actionsExecuted = emptyList()
+                        )
+                    }
+                }
+            }
+
+            onStatusUpdate("Loading neural memory…")
+            val history = chatDao.getLastMessages(limit = 20)
+
+            val currentMd5 = if (rawSnapshot.isNotBlank()) {
+                EntityAccessibilityService.computeScreenMd5(rawSnapshot)
+            } else {
+                ""
+            }
+            val hashChanged = rawSnapshot.isNotBlank() &&
+                (lastSentScreenMd5 == null || currentMd5 != lastSentScreenMd5)
 
             val augmentedUserPrompt = when {
                 rawSnapshot.isBlank() -> cleanInput
-                hasSignificantChange -> {
-                    lastSentScreenSnapshot = rawSnapshot
+                hashChanged -> {
+                    lastSentScreenMd5 = currentMd5
                     "$cleanInput\n\n[CURRENT DEVICE SCREEN SNAPSHOT]\n$rawSnapshot"
                 }
                 else -> {
                     TelemetryBus.logInfo(
                         "SYS",
-                        "Screen change <= 5%; skipping duplicate screen snapshot to conserve API quota."
+                        "Screen MD5 matches previous snapshot ($currentMd5); omitting duplicate screen payload."
                     )
-                    "$cleanInput\n\n[SCREEN UNCHANGED — <=5% difference from last turn; omitted]"
+                    "$cleanInput\n\n[SCREEN UNCHANGED — identical MD5 hash; snapshot omitted]"
                 }
             }
 
@@ -151,7 +180,7 @@ class AIAgentRepository(
             val executedActions = mutableListOf<String>()
             var finalAssistantText = ""
             var activeModel = settings.modelName.ifBlank { AgentSettings.DEFAULT_MODEL_NAME }
-            var lastActionWasLaunchOrSwipe = false
+            var lastActionChangedScreen = false
 
             for (iteration in 1..MAX_TOOL_ITERATIONS) {
                 onStatusUpdate("Reasoning (cycle $iteration)…")
@@ -231,48 +260,46 @@ class AIAgentRepository(
                         )
                     )
 
+                    // Execute all emitted tool calls sequentially in one batch without re-asking the AI in between
                     for (toolCall in normalizedToolCalls) {
                         onStatusUpdate("Executing tool: ${toolCall.function.name}…")
-                        val isLaunchOrSwipe = toolCall.function.name == "device_action" && (
-                            toolCall.function.arguments.contains("\"launch_app\"", ignoreCase = true) ||
-                                toolCall.function.arguments.contains("\"shizuku_swipe\"", ignoreCase = true) ||
-                                toolCall.function.arguments.contains("\"swipe\"", ignoreCase = true)
-                            )
+                        val isReadScreen = toolCall.function.name == "device_action" &&
+                            toolCall.function.arguments.contains("\"read_screen\"", ignoreCase = true) &&
+                            !toolCall.function.arguments.contains("\"actions\"", ignoreCase = true)
 
-                        val toolResult = if (lastActionWasLaunchOrSwipe &&
-                            toolCall.function.name == "device_action" &&
-                            toolCall.function.arguments.contains("\"read_screen\"", ignoreCase = true)
-                        ) {
-                            TelemetryBus.logInfo("TOOL", "Skipped redundant read_screen immediately after launch/swipe")
+                        val toolResult = if (lastActionChangedScreen && isReadScreen) {
+                            TelemetryBus.logInfo("TOOL", "Skipped redundant read_screen; returning MD5-checked screen")
                             val settled = EntityAccessibilityService.refreshScreenSnapshot().take(1500)
-                            val prev = lastSentScreenSnapshot
-                            if (prev != null && !EntityAccessibilityService.hasSignificantScreenChange(prev, settled)) {
-                                "Screen settled with <=5% change since last snapshot."
+                            val md5 = EntityAccessibilityService.computeScreenMd5(settled)
+                            if (md5 == lastSentScreenMd5) {
+                                "[SCREEN UNCHANGED — identical MD5 hash ($md5)]"
                             } else {
-                                lastSentScreenSnapshot = settled
-                                "Action already waited for the new screen to settle. Current UI:\n$settled"
+                                lastSentScreenMd5 = md5
+                                "Settled screen:\n$settled"
                             }
                         } else {
                             val rawResult = executeToolCall(toolCall)
-                            if (toolCall.function.name == "device_action" &&
-                                toolCall.function.arguments.contains("\"read_screen\"", ignoreCase = true)
-                            ) {
-                                val prev = lastSentScreenSnapshot
-                                if (prev != null && !EntityAccessibilityService.hasSignificantScreenChange(prev, rawResult)) {
-                                    TelemetryBus.logInfo("SYS", "read_screen delta <= 5%; suppressing duplicate screen payload")
-                                    "[SCREEN UNCHANGED — <=5% difference from previous snapshot]"
+                            if (isReadScreen) {
+                                val md5 = EntityAccessibilityService.computeScreenMd5(rawResult.take(1500))
+                                if (md5 == lastSentScreenMd5) {
+                                    TelemetryBus.logInfo("SYS", "read_screen MD5 unchanged ($md5); suppressing duplicate payload")
+                                    "[SCREEN UNCHANGED — identical MD5 hash]"
                                 } else {
-                                    lastSentScreenSnapshot = rawResult.take(1500)
+                                    lastSentScreenMd5 = md5
                                     rawResult
                                 }
                             } else {
+                                if (rawResult.contains("[UPDATED SCREEN SNAPSHOT")) {
+                                    val live = EntityAccessibilityService.latestScreenText.value.take(1500)
+                                    if (live.isNotBlank()) {
+                                        lastSentScreenMd5 = EntityAccessibilityService.computeScreenMd5(live)
+                                    }
+                                }
                                 rawResult
                             }
                         }
 
-                        lastActionWasLaunchOrSwipe = isLaunchOrSwipe &&
-                            !toolResult.startsWith("Launch failed", ignoreCase = true) &&
-                            !toolResult.startsWith("Swipe failed", ignoreCase = true)
+                        lastActionChangedScreen = toolResult.contains("[UPDATED SCREEN SNAPSHOT")
                         executedActions.add("${toolCall.function.name}: ${toolResult.take(120)}")
 
                         chatDao.insertMessage(
@@ -307,11 +334,15 @@ class AIAgentRepository(
                 finalAssistantText = "Max tool reasoning cycles ($MAX_TOOL_ITERATIONS) reached."
             }
 
-            // Also execute any inline JSON device action blocks emitted directly in text
+            // Execute any inline JSON arrays or single device_action blocks emitted in text sequentially
             val inlineResults = actionExecutor.extractAndExecuteInlineActions(finalAssistantText)
             if (inlineResults.isNotEmpty()) {
                 executedActions.addAll(inlineResults)
-                TelemetryBus.logAction("ACTION", "Executed ${inlineResults.size} inline action(s)")
+                val live = EntityAccessibilityService.latestScreenText.value.take(1500)
+                if (live.isNotBlank()) {
+                    lastSentScreenMd5 = EntityAccessibilityService.computeScreenMd5(live)
+                }
+                TelemetryBus.logAction("ACTION", "Executed ${inlineResults.size} inline action batch/block(s)")
             }
 
             chatDao.insertMessage(
@@ -352,11 +383,17 @@ class AIAgentRepository(
             if (response.code() != 429 || attempt >= MAX_RATE_LIMIT_RETRIES) {
                 return response
             }
+            val backoffMultiplier = 1L shl attempt // 1x -> 15s, 2x -> 30s, 4x -> 60s
+            val waitMs = rateLimitCooldownMs * backoffMultiplier
             attempt++
-            TelemetryBus.logWarn("SYS", "Rate limit hit. Cooling down for 15 seconds...")
-            voiceFeedbackManager?.speakStatus("Rate limit reached. Cooling down for 15 seconds.")
-            onStatusUpdate("Rate limit hit — cooling down 15s…")
-            delay(rateLimitCooldownMs)
+            val waitSec = (waitMs / 1000L).coerceAtLeast(1L)
+            TelemetryBus.logWarn(
+                "SYS",
+                "Rate limit hit. Cooling down for $waitSec seconds... (backoff attempt $attempt/$MAX_RATE_LIMIT_RETRIES)"
+            )
+            voiceFeedbackManager?.speakStatus("Rate limit reached. Cooling down for $waitSec seconds.")
+            onStatusUpdate("Rate limit hit — cooling down ${waitSec}s…")
+            delay(waitMs)
         }
     }
 
@@ -422,28 +459,46 @@ class AIAgentRepository(
             put("required", buildJsonArray { add(JsonPrimitive("query")) })
         }
 
+        val singleActionProperties: JsonObject = buildJsonObject {
+            putJsonObject("action") {
+                put("type", "string")
+                put(
+                    "description",
+                    "Action type: shizuku_tap, shizuku_swipe, shizuku_shell, launch_app, type_text, click_text, press_back, press_home, read_screen"
+                )
+            }
+            putJsonObject("x") { put("type", "integer") }
+            putJsonObject("y") { put("type", "integer") }
+            putJsonObject("x1") { put("type", "integer") }
+            putJsonObject("y1") { put("type", "integer") }
+            putJsonObject("x2") { put("type", "integer") }
+            putJsonObject("y2") { put("type", "integer") }
+            putJsonObject("duration_ms") { put("type", "integer") }
+            putJsonObject("text") { put("type", "string") }
+            putJsonObject("command") { put("type", "string") }
+            putJsonObject("package") { put("type", "string") }
+            putJsonObject("opens_new_screen") { put("type", "boolean") }
+        }
+
         val actionSchema: JsonObject = buildJsonObject {
             put("type", "object")
             putJsonObject("properties") {
-                putJsonObject("action") {
-                    put("type", "string")
+                putJsonObject("actions") {
+                    put("type", "array")
                     put(
                         "description",
-                        "Action type: shizuku_tap, shizuku_swipe, shizuku_shell, launch_app, type_text, click_text, press_back, press_home, read_screen"
+                        "Optional batch array of 2-3 predicted sequential actions executed without waiting for another AI turn."
                     )
+                    putJsonObject("items") {
+                        put("type", "object")
+                        put("properties", singleActionProperties)
+                        put("required", buildJsonArray { add(JsonPrimitive("action")) })
+                    }
                 }
-                putJsonObject("x") { put("type", "integer") }
-                putJsonObject("y") { put("type", "integer") }
-                putJsonObject("x1") { put("type", "integer") }
-                putJsonObject("y1") { put("type", "integer") }
-                putJsonObject("x2") { put("type", "integer") }
-                putJsonObject("y2") { put("type", "integer") }
-                putJsonObject("duration_ms") { put("type", "integer") }
-                putJsonObject("text") { put("type", "string") }
-                putJsonObject("command") { put("type", "string") }
-                putJsonObject("package") { put("type", "string") }
+                singleActionProperties.forEach { (key, value) ->
+                    put(key, value)
+                }
             }
-            put("required", buildJsonArray { add(JsonPrimitive("action")) })
         }
 
         return listOf(
@@ -459,7 +514,7 @@ class AIAgentRepository(
                 type = "function",
                 function = GroqToolFunction(
                     name = "device_action",
-                    description = "Execute a physical device control action via Shizuku ADB or Android AccessibilityService.",
+                    description = "Execute a single action or a batch `actions` array of 2-3 sequential device control actions via Shizuku ADB or AccessibilityService.",
                     parameters = actionSchema
                 )
             )
@@ -471,5 +526,6 @@ class AIAgentRepository(
         private const val FALLBACK_TOOL_MODEL = "openai/gpt-oss-20b"
         const val RATE_LIMIT_COOLDOWN_MS = 15_000L
         private const val MAX_RATE_LIMIT_RETRIES = 3
+        private const val UNCHANGED_SCREEN_WAIT_MS = 500L
     }
 }

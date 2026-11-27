@@ -246,7 +246,7 @@ class ShizukuManager(private val context: Context) {
                     bindUserService()
                     withTimeoutOrNull(USER_SERVICE_BIND_TIMEOUT_MS) {
                         while (shellService == null) {
-                            delay(150)
+                            delay(BIND_POLL_INTERVAL_MS)
                         }
                     }
                 }
@@ -291,6 +291,22 @@ class ShizukuManager(private val context: Context) {
             TelemetryBus.logError("SHIZUKU", err)
             ShizukuCommandResult(false, -1, err)
         }
+    }
+
+    suspend fun executeCommandBatch(
+        commands: List<String>,
+        interCommandDelayMs: Long = 0L
+    ): List<ShizukuCommandResult> {
+        if (commands.isEmpty()) return emptyList()
+        val results = mutableListOf<ShizukuCommandResult>()
+        for ((index, cmd) in commands.withIndex()) {
+            val res = executeCommand(cmd)
+            results.add(res)
+            if (interCommandDelayMs > 0L && index < commands.lastIndex) {
+                delay(interCommandDelayMs)
+            }
+        }
+        return results
     }
 
     private fun executeViaLegacyProcess(command: String): ShizukuCommandResult {
@@ -349,5 +365,6 @@ class ShizukuManager(private val context: Context) {
         private const val REQUEST_CODE_SHIZUKU = 1001
         private const val USER_SERVICE_BIND_TIMEOUT_MS = 10_000L
         private const val COMMAND_TIMEOUT_MS = 15_000L
+        private const val BIND_POLL_INTERVAL_MS = 50L
     }
 }
