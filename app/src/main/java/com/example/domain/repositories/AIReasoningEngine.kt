@@ -2,6 +2,7 @@ package com.example.domain.repositories
 
 import com.example.data.local.ChatDao
 import com.example.data.local.ChatMessage
+import com.example.data.local.IncomingMessage
 import com.example.data.local.LocalAIManager
 import com.example.data.local.SecurePreferencesManager
 import com.example.data.network.GroqApi
@@ -40,7 +41,8 @@ import retrofit2.Response
 class AIReasoningEngine(
     private val chatDao: ChatDao,
     private val preferencesManager: SecurePreferencesManager,
-    private val localAIManager: LocalAIManager,
+    private val localAIManager: LocalAIManager? = null,
+    private val localResponseEngine: LocalResponseEngine = LocalResponseEngine(),
     private val networkModule: NetworkModule,
     private val webSearchEngine: WebSearchEngine,
     private val actionExecutor: ActionExecutor,
@@ -61,32 +63,131 @@ class AIReasoningEngine(
         TelemetryBus.logInfo("MEMORY", "Room database memory purged")
     }
 
+    fun getLastSentScreenMd5(): String? = lastSentScreenMd5
+
+    fun hasScreenHashChangedForDispatch(snapshot: String): Boolean {
+        val clean = snapshot.trim()
+        if (clean.isEmpty()) return false
+        val md5 = screenReader.computeMd5(clean)
+        return lastSentScreenMd5 == null || md5 != lastSentScreenMd5
+    }
+
     fun classifyIntent(
         userInput: String,
         isAutonomousContinuation: Boolean = false
     ): InferenceRoute {
         if (isAutonomousContinuation) return InferenceRoute.CLOUD_GROQ
-
-        val normalized = userInput.trim().lowercase()
-        if (normalized.isEmpty()) return InferenceRoute.LOCAL_SLM
-
-        val containsComplexSignal = COMPLEX_KEYWORDS.any { keyword ->
-            normalized.contains(keyword)
+        return if (localResponseEngine.getLocalResponse(userInput) != null) {
+            InferenceRoute.LOCAL_SLM
+        } else {
+            InferenceRoute.CLOUD_GROQ
         }
-        if (containsComplexSignal) {
-            return InferenceRoute.CLOUD_GROQ
-        }
+    }
 
-        val matchesSimpleIntent = SIMPLE_PATTERNS.any { pattern ->
-            normalized == pattern ||
-                normalized.startsWith("$pattern ") ||
-                normalized.contains(pattern)
-        }
-        if (matchesSimpleIntent && normalized.length <= 72) {
-            return InferenceRoute.LOCAL_SLM
+    suspend fun generateIncomingMessageReply(
+        incoming: IncomingMessage,
+        appDisplayName: String
+    ): ReasoningResult = withContext(Dispatchers.IO) {
+        val cleanMsg = incoming.message.trim()
+        if (cleanMsg.isEmpty()) {
+            return@withContext ReasoningResult.Failure("Incoming message text is empty.")
         }
 
-        return InferenceRoute.CLOUD_GROQ
+        // Step 1: Fast rule-based check via LocalResponseEngine
+        val instantLocalReply = localResponseEngine.getLocalResponse(cleanMsg)
+        if (instantLocalReply != null) {
+            TelemetryBus.logAi(
+                "ROUTER",
+                "Incoming message from ${incoming.sender} matched LocalResponseEngine -> instant reply (0 API calls)"
+            )
+            chatDao.insertMessage(
+                ChatMessage(role = "user", content = "[${incoming.sender} @ $appDisplayName]: $cleanMsg")
+            )
+            chatDao.insertMessage(
+                ChatMessage(role = "assistant", content = instantLocalReply)
+            )
+            return@withContext ReasoningResult.Success(
+                reply = instantLocalReply,
+                actionsExecuted = emptyList(),
+                route = InferenceRoute.LOCAL_SLM
+            )
+        }
+
+        // Step 2: Complex message -> escalate to Groq API
+        val settings = preferencesManager.getSettings()
+        if (settings.groqApiKey.isBlank()) {
+            val err = "Groq API Key missing; cannot draft complex Digital Twin reply for ${incoming.sender}."
+            TelemetryBus.logWarn("TWIN", err)
+            return@withContext ReasoningResult.Failure(err)
+        }
+
+        TelemetryBus.logAi(
+            "ROUTER",
+            "Incoming message from ${incoming.sender} requires complex reasoning -> Routing to CLOUD_GROQ"
+        )
+
+        return@withContext try {
+            val digitalTwinPrompt = """
+                You are Ayoub's Digital Twin replying to an incoming chat message on $appDisplayName.
+                Sender: ${incoming.sender}
+                Message: "$cleanMsg"
+                Respond naturally, concisely, and helpfully in the same language as the sender.
+                Output ONLY the reply text that should be sent back to ${incoming.sender}.
+            """.trimIndent()
+
+            val request = GroqChatRequest(
+                model = settings.modelName.ifBlank { AgentSettings.DEFAULT_MODEL_NAME },
+                messages = listOf(
+                    GroqMessage(
+                        role = "system",
+                        content = "You are Ayoub's personal AI assistant acting as his Digital Twin for messaging."
+                    ),
+                    GroqMessage(role = "user", content = digitalTwinPrompt)
+                ),
+                temperature = 0.35,
+                maxTokens = 320
+            )
+
+            val response = executeGroqWithRateLimitRetry(
+                api = networkModule.getGroqApi(),
+                authorization = "Bearer ${settings.groqApiKey}",
+                request = request,
+                onStatusUpdate = {}
+            )
+
+            if (!response.isSuccessful) {
+                val rawErr = response.errorBody()?.string().orEmpty()
+                val detail = parseGroqErrorMessage(rawErr, response.message())
+                val err = "Groq HTTP ${response.code()}: $detail"
+                TelemetryBus.logError("TWIN", err)
+                return@withContext ReasoningResult.Failure(err)
+            }
+
+            val replyText = response.body()?.choices?.firstOrNull()?.message?.content.orEmpty().trim()
+            if (replyText.isEmpty()) {
+                return@withContext ReasoningResult.Failure("Groq returned empty Digital Twin reply.")
+            }
+
+            chatDao.insertMessage(
+                ChatMessage(role = "user", content = "[${incoming.sender} @ $appDisplayName]: $cleanMsg")
+            )
+            chatDao.insertMessage(
+                ChatMessage(role = "assistant", content = replyText)
+            )
+            TelemetryBus.logAi("TWIN", "Cloud reply drafted for ${incoming.sender}: ${replyText.take(160)}")
+
+            ReasoningResult.Success(
+                reply = replyText,
+                actionsExecuted = emptyList(),
+                route = InferenceRoute.CLOUD_GROQ
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val err = "Digital Twin reply failure: ${e.message ?: e::class.java.simpleName}"
+            TelemetryBus.logError("TWIN", err)
+            ReasoningResult.Failure(err)
+        }
     }
 
     suspend fun runReasoningLoop(
@@ -102,35 +203,26 @@ class AIReasoningEngine(
             return@withContext ReasoningResult.Failure("Empty directive provided.")
         }
 
-        val route = classifyIntent(
-            userInput = cleanInput,
-            isAutonomousContinuation = isAutonomousContinuation
-        )
-
-        if (route == InferenceRoute.LOCAL_SLM) {
-            onStatusUpdate("Local SLM fast response…")
-            TelemetryBus.logAi("ROUTER", "Intent classified as simple -> Routing to LOCAL_SLM")
-            return@withContext try {
-                val localReply = localAIManager.generateFastResponse(
-                    prompt = cleanInput,
-                    systemStatusSummary = systemStatusSummary
+        // Step 1: Rule-Based Local Fast Response Engine (zero heavy LLM, zero cloud latency)
+        if (!isAutonomousContinuation) {
+            val localFastReply = localResponseEngine.getLocalResponse(cleanInput)
+            if (localFastReply != null) {
+                onStatusUpdate("Local instant response…")
+                TelemetryBus.logAi(
+                    "ROUTER",
+                    "LocalResponseEngine matched simple intent -> instant reply (0 Groq API calls)"
                 )
                 chatDao.insertMessage(ChatMessage(role = "user", content = cleanInput))
-                chatDao.insertMessage(ChatMessage(role = "assistant", content = localReply))
-                ReasoningResult.Success(
-                    reply = localReply,
+                chatDao.insertMessage(ChatMessage(role = "assistant", content = localFastReply))
+                return@withContext ReasoningResult.Success(
+                    reply = localFastReply,
                     actionsExecuted = emptyList(),
                     route = InferenceRoute.LOCAL_SLM
                 )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val err = "Local SLM inference failure: ${e.message ?: e::class.java.simpleName}"
-                TelemetryBus.logError("LOCAL_SLM", err)
-                ReasoningResult.Failure(err)
             }
         }
 
+        // Step 2: Complex reasoning -> Groq Cloud API
         val settings = preferencesManager.getSettings()
         if (settings.groqApiKey.isBlank()) {
             val err = "Groq API Key is missing. Configure it in Settings."
@@ -138,7 +230,7 @@ class AIReasoningEngine(
             return@withContext ReasoningResult.Failure(err)
         }
 
-        TelemetryBus.logAi("ROUTER", "Intent requires deep/tool execution -> Routing to CLOUD_GROQ")
+        TelemetryBus.logAi("ROUTER", "Complex reasoning required -> Routing to CLOUD_GROQ")
 
         try {
             var rawSnapshot = if (includeScreenContext) {
@@ -193,9 +285,9 @@ class AIReasoningEngine(
                 else -> {
                     TelemetryBus.logInfo(
                         "SYS",
-                        "Screen MD5 matches previous snapshot ($currentMd5); omitting duplicate screen payload."
+                        "Screen MD5 identical ($currentMd5); screen update omitted from Groq request."
                     )
-                    "$cleanInput\n\n[SCREEN UNCHANGED — identical MD5 hash; snapshot omitted]"
+                    cleanInput
                 }
             }
 
@@ -586,18 +678,5 @@ class AIReasoningEngine(
         const val RATE_LIMIT_COOLDOWN_MS = 15_000L
         private const val MAX_RATE_LIMIT_RETRIES = 3
         private const val UNCHANGED_SCREEN_WAIT_MS = 500L
-
-        private val SIMPLE_PATTERNS = setOf(
-            "hi", "hello", "hey", "yo", "sup", "ok", "okay", "thanks", "thank you",
-            "ping", "status", "health", "ready", "who are you", "what can you do",
-            "help", "مرحبا", "السلام", "اهلا", "الحالة", "جاهز", "من انت"
-        )
-
-        private val COMPLEX_KEYWORDS = setOf(
-            "open", "launch", "tap", "click", "swipe", "scroll", "type", "enter",
-            "search", "web", "google", "find", "look up", "settings", "shell",
-            "back", "home", "inspect", "screen", "app", "navigate", "monitor",
-            "verify", "check screen", "افتح", "شغل", "ابحث", "اضغط", "اكتب", "الشاشة", "الاعدادات"
-        )
     }
 }

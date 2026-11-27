@@ -75,7 +75,7 @@ class EntityNotificationListener : NotificationListenerService() {
         if (senderName.isEmpty() || messageText.isEmpty()) return
 
         listenerScope.launch {
-            captureAndPersistNotification(
+            val persisted = captureAndPersistNotification(
                 packageName = packageName,
                 senderName = senderName,
                 messageText = messageText,
@@ -83,6 +83,10 @@ class EntityNotificationListener : NotificationListenerService() {
                 dao = incomingMessageDao,
                 ownPackageName = applicationContext.packageName
             )
+            if (persisted != null) {
+                DigitalTwinCoordinator.getInstance(applicationContext)
+                    .handleIncomingNotification(persisted)
+            }
         }
     }
 

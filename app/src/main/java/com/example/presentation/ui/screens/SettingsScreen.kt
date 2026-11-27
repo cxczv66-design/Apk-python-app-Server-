@@ -100,6 +100,7 @@ fun SettingsScreen(
     onOpenAccessibility: () -> Unit,
     onOpenOverlay: () -> Unit,
     onOpenNotificationListener: () -> Unit = {},
+    onToggleSafeMode: (Boolean) -> Unit = {},
     onToggleTts: (Boolean) -> Unit = {},
     onTestVoice: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -641,6 +642,55 @@ fun SettingsScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (settings.safeModeEnabled) {
+                            AcidEmerald.copy(alpha = 0.08f)
+                        } else {
+                            CyberBorder.copy(alpha = 0.25f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (settings.safeModeEnabled) AcidEmerald.copy(alpha = 0.5f) else CyberBorder
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.label_safe_mode),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (settings.safeModeEnabled) AcidEmerald else CyberTextPrimary
+                                )
+                                Text(
+                                    text = stringResource(R.string.desc_safe_mode),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CyberTextSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = settings.safeModeEnabled,
+                                onCheckedChange = onToggleSafeMode,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = CyberVoid,
+                                    checkedTrackColor = AcidEmerald,
+                                    uncheckedThumbColor = CyberTextSecondary,
+                                    uncheckedTrackColor = CyberBorder
+                                ),
+                                modifier = Modifier.testTag("safe_mode_switch")
+                            )
                         }
                     }
                 }

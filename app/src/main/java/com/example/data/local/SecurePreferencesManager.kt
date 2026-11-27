@@ -45,6 +45,7 @@ class SecurePreferencesManager(context: Context) {
         systemPrompt: String,
         modelName: String = AgentSettings.DEFAULT_MODEL_NAME,
         ttsEnabled: Boolean = _settingsFlow.value.ttsEnabled,
+        safeModeEnabled: Boolean = _settingsFlow.value.safeModeEnabled,
         localModelPath: String = _settingsFlow.value.localModelPath
     ) {
         val cleanKey = groqApiKey.trim()
@@ -61,6 +62,7 @@ class SecurePreferencesManager(context: Context) {
             .putString(KEY_MODEL_NAME, cleanModel)
             .putString(KEY_SYSTEM_PROMPT, cleanPrompt)
             .putBoolean(KEY_TTS_ENABLED, ttsEnabled)
+            .putBoolean(KEY_SAFE_MODE_ENABLED, safeModeEnabled)
             .putString(KEY_LOCAL_MODEL_PATH, cleanLocalPath)
             .apply()
 
@@ -71,6 +73,7 @@ class SecurePreferencesManager(context: Context) {
             modelName = cleanModel,
             systemPrompt = cleanPrompt,
             ttsEnabled = ttsEnabled,
+            safeModeEnabled = safeModeEnabled,
             localModelPath = cleanLocalPath
         )
     }
@@ -78,6 +81,11 @@ class SecurePreferencesManager(context: Context) {
     fun setTtsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_TTS_ENABLED, enabled).apply()
         _settingsFlow.value = _settingsFlow.value.copy(ttsEnabled = enabled)
+    }
+
+    fun setSafeModeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SAFE_MODE_ENABLED, enabled).apply()
+        _settingsFlow.value = _settingsFlow.value.copy(safeModeEnabled = enabled)
     }
 
     private fun loadSettings(): AgentSettings {
@@ -90,6 +98,7 @@ class SecurePreferencesManager(context: Context) {
             systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, AgentSettings.DEFAULT_SYSTEM_PROMPT)
                 ?: AgentSettings.DEFAULT_SYSTEM_PROMPT,
             ttsEnabled = prefs.getBoolean(KEY_TTS_ENABLED, true),
+            safeModeEnabled = prefs.getBoolean(KEY_SAFE_MODE_ENABLED, true),
             localModelPath = prefs.getString(KEY_LOCAL_MODEL_PATH, AgentSettings.DEFAULT_LOCAL_MODEL_PATH)
                 ?: AgentSettings.DEFAULT_LOCAL_MODEL_PATH
         )
@@ -105,6 +114,7 @@ class SecurePreferencesManager(context: Context) {
         private const val KEY_MODEL_NAME = "model_name"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_TTS_ENABLED = "tts_enabled"
+        private const val KEY_SAFE_MODE_ENABLED = "safe_mode_enabled"
         private const val KEY_LOCAL_MODEL_PATH = "local_model_path"
     }
 }

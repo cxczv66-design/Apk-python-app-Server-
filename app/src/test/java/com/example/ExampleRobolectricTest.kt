@@ -27,7 +27,10 @@ import com.example.presentation.ui.MainScreen
 import com.example.presentation.ui.theme.TheHiveMindTheme
 import com.example.presentation.viewmodels.MainViewModel
 import androidx.compose.ui.test.performScrollTo
+import com.example.data.local.IncomingMessage
+import com.example.domain.repositories.LocalResponseEngine
 import com.example.services.ActionExecutor
+import com.example.services.DigitalTwinCoordinator
 import com.example.services.EntityNotificationListener
 import com.example.services.ScreenReader
 import com.example.services.ShizukuManager
@@ -146,6 +149,7 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("proxy_ip_input").assertIsDisplayed()
         composeRule.onNodeWithTag("tts_enabled_switch").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("notification_listener_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("safe_mode_switch").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("nav_tab_memory").performClick()
         composeRule.onNodeWithTag("memory_directive_input").assertIsDisplayed()
@@ -556,5 +560,110 @@ class ExampleRobolectricTest {
                 it.tag == "EAR" && it.message == "[EAR] Captured message from Omar on WhatsApp"
             }
         )
+    }
+
+    @Test
+    fun `local response engine handles greetings and status checks without cloud calls`() {
+        val localEngine = LocalResponseEngine()
+
+        val enGreeting = localEngine.getLocalResponse("Hello!")
+        assertTrue(enGreeting != null && enGreeting.contains("AI assistant"))
+
+        val arGreeting = localEngine.getLocalResponse("مرحبا كيف حالك")
+        assertTrue(arGreeting != null && arGreeting.contains("أيوب"))
+
+        val status = localEngine.getLocalResponse("where is Ayoub?")
+        assertEquals("Ayoub is sleeping/busy right now.", status)
+
+        assertEquals(null, localEngine.getLocalResponse("What is 25 * 4?"))
+        assertEquals(null, localEngine.getLocalResponse("Search latest Android AI news"))
+        assertEquals(null, localEngine.getLocalResponse("Can you summarize our project architecture?"))
+    }
+
+    @Test
+    fun `digital twin coordinator routes greeting locally in safe mode and escalates complex message to groq`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = SecurePreferencesManager(context)
+        prefs.saveSettings(
+            groqApiKey = "gsk_test_twin",
+            proxyIp = "",
+            proxyPort = "",
+            systemPrompt = "Digital Twin",
+            modelName = "llama-3.3-70b-versatile",
+            safeModeEnabled = true
+        )
+
+        var cloudCalls = 0
+        val interceptor = Interceptor { chain ->
+            cloudCalls++
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(
+                    """{"id":"chatcmpl-twin","choices":[{"index":0,"message":{"role":"assistant","content":"25 multiplied by 4 is 100."},"finish_reason":"stop"}]}"""
+                        .toResponseBody("application/json".toMediaType())
+                )
+                .build()
+        }
+
+        val networkModule = NetworkModule(prefs, extraInterceptor = interceptor)
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val screenReader = ScreenReader()
+        val shizuku = ShizukuManager(context)
+        val actionExecutor = ActionExecutor(shizuku, screenReader)
+        val reasoningEngine = AIReasoningEngine(
+            chatDao = db.chatDao(),
+            preferencesManager = prefs,
+            localResponseEngine = LocalResponseEngine(),
+            networkModule = networkModule,
+            webSearchEngine = WebSearchEngine(networkModule),
+            actionExecutor = actionExecutor,
+            screenReader = screenReader
+        )
+        val coordinator = DigitalTwinCoordinator(
+            context = context,
+            preferencesManager = prefs,
+            database = db,
+            networkModule = networkModule,
+            screenReader = screenReader,
+            shizukuManager = shizuku,
+            actionExecutor = actionExecutor,
+            reasoningEngine = reasoningEngine,
+            incomingMessageDao = db.incomingMessageDao()
+        )
+
+        runBlocking {
+            // 1. Simple greeting -> LocalResponseEngine (0 Groq calls) + queued in Safe Mode
+            val greetingMsg = IncomingMessage(
+                id = 1L,
+                sender = "Ali",
+                appPackage = "com.whatsapp",
+                message = "hi"
+            )
+            val localRes = coordinator.handleIncomingNotification(greetingMsg)
+            assertTrue(localRes is ReasoningResult.Success)
+            assertEquals(InferenceRoute.LOCAL_SLM, (localRes as ReasoningResult.Success).route)
+            assertEquals(0, cloudCalls)
+            assertEquals(1, coordinator.pendingDrafts.value.size)
+
+            // 2. Complex math question -> Groq Cloud (1 call) + queued in Safe Mode
+            val complexMsg = IncomingMessage(
+                id = 2L,
+                sender = "Sara",
+                appPackage = "org.telegram.messenger",
+                message = "What is 25 * 4?"
+            )
+            val cloudRes = coordinator.handleIncomingNotification(complexMsg)
+            assertTrue(cloudRes is ReasoningResult.Success)
+            assertEquals(InferenceRoute.CLOUD_GROQ, (cloudRes as ReasoningResult.Success).route)
+            assertEquals(1, cloudCalls)
+            assertEquals(2, coordinator.pendingDrafts.value.size)
+            assertEquals("25 multiplied by 4 is 100.", coordinator.pendingDrafts.value[1].draftedReply)
+        }
+        db.close()
     }
 }

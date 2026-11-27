@@ -56,6 +56,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -81,6 +82,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.models.LocalSlmStatus
+import com.example.domain.models.PendingReplyDraft
 import com.example.presentation.ui.components.CyberGridBackdrop
 import com.example.presentation.ui.components.CyberPanel
 import com.example.presentation.ui.components.CyberStaggeredReveal
@@ -109,6 +111,8 @@ fun DashboardScreen(
     onOpenAccessibility: () -> Unit,
     onOpenOverlay: () -> Unit,
     onClearLogs: () -> Unit,
+    onApproveDraft: (PendingReplyDraft) -> Unit = {},
+    onDismissDraft: (PendingReplyDraft) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val logListState = rememberLazyListState()
@@ -469,6 +473,78 @@ fun DashboardScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            // Safe Mode Pending Digital Twin Reply Approval Card
+            val activeDraft = uiState.pendingDrafts.lastOrNull()
+            if (activeDraft != null) {
+                CyberPanel(
+                    accentColor = AcidEmerald.copy(alpha = 0.7f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pending_draft_card")
+                ) {
+                    Text(
+                        text = "SAFE MODE DRAFT // ${activeDraft.sender} @ ${activeDraft.appDisplayName} (${activeDraft.route})",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = AcidEmerald,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Incoming: \"${activeDraft.originalMessage}\"",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CyberTextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Reply: \"${activeDraft.draftedReply}\"",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = CyberTextPrimary,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { onApproveDraft(activeDraft) },
+                            shape = MaterialTheme.shapes.small,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AcidEmerald,
+                                contentColor = CyberVoid
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("approve_draft_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_approve_send),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onDismissDraft(activeDraft) },
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("dismiss_draft_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_dismiss_draft),
+                                style = MaterialTheme.typography.labelLarge
+                            )
                         }
                     }
                 }

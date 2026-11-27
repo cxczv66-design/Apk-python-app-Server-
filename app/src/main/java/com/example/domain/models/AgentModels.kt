@@ -22,6 +22,17 @@ sealed class ReasoningResult {
     data class Failure(val errorMessage: String) : ReasoningResult()
 }
 
+data class PendingReplyDraft(
+    val incomingMessageId: Long,
+    val sender: String,
+    val appPackage: String,
+    val appDisplayName: String,
+    val originalMessage: String,
+    val draftedReply: String,
+    val route: InferenceRoute,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
 data class AgentSettings(
     val groqApiKey: String = "",
     val proxyIp: String = "",
@@ -29,6 +40,7 @@ data class AgentSettings(
     val modelName: String = DEFAULT_MODEL_NAME,
     val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
     val ttsEnabled: Boolean = true,
+    val safeModeEnabled: Boolean = true,
     val localModelPath: String = DEFAULT_LOCAL_MODEL_PATH
 ) {
     val hasValidProxy: Boolean

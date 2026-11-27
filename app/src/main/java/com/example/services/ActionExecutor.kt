@@ -420,6 +420,71 @@ class ActionExecutor(
         }
     }
 
+    suspend fun sendReplyViaShizuku(
+        appPackage: String,
+        sender: String,
+        replyText: String
+    ): Pair<Boolean, String> {
+        val safePkg = appPackage.replace(Regex("[^A-Za-z0-9._]"), "")
+        val cleanReply = replyText.trim()
+        if (safePkg.isEmpty() || cleanReply.isEmpty()) {
+            return false to "Missing package or reply text."
+        }
+
+        return try {
+            TelemetryBus.logAction("TWIN", "Sending reply to \"$sender\" on $safePkg via Shizuku")
+
+            // 1. Launch / bring the chat app to the foreground via Shizuku
+            val launchCmd = "monkey -p $safePkg -c android.intent.category.LAUNCHER 1"
+            val launchRes = shizukuManager.executeCommand(launchCmd)
+            if (!launchRes.success) {
+                return false to "Failed to open $safePkg via Shizuku: ${launchRes.output}"
+            }
+            delay(DELAY_LAUNCH_OR_NEW_SCREEN_MS)
+
+            // 2. If not already inside the sender's chat thread, try clicking sender row via Accessibility
+            if (sender.isNotBlank()) {
+                val openedChat = screenReader.clickByText(sender)
+                if (openedChat) {
+                    delay(1_000L)
+                }
+            }
+
+            // 3. Inject reply text via Accessibility first (supports Unicode/Arabic) or Shizuku input text
+            val injected = screenReader.injectText(cleanReply)
+            if (!injected) {
+                val escaped = cleanReply.replace("\"", "\\\"").replace(" ", "%s")
+                val typeRes = shizukuManager.executeCommand("input text \"$escaped\"")
+                if (!typeRes.success) {
+                    return false to "Failed to input reply text via Shizuku: ${typeRes.output}"
+                }
+            }
+            delay(DELAY_TYPE_MS)
+
+            // 4. Trigger Send button via Accessibility ("Send" / "إرسال") or Shizuku Enter keyevent 66
+            val clickedSend = screenReader.clickByText("Send") || screenReader.clickByText("إرسال")
+            val sendOk = if (clickedSend) {
+                true
+            } else {
+                shizukuManager.executeCommand("input keyevent 66").success
+            }
+
+            if (sendOk) {
+                voiceFeedbackManager?.speakStatus("Replied to $sender.")
+                TelemetryBus.logAction("TWIN", "Reply dispatched to $sender on $safePkg")
+                true to "Reply sent to $sender on $safePkg."
+            } else {
+                false to "Typed reply but failed to press Send via Shizuku."
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val err = "Shizuku auto-reply error: ${e.message ?: e::class.java.simpleName}"
+            TelemetryBus.logError("TWIN", err)
+            false to err
+        }
+    }
+
     suspend fun extractAndExecuteInlineActions(aiResponseText: String): List<String> {
         val results = mutableListOf<String>()
         val candidates = findInlineActionJsonBlocks(aiResponseText)

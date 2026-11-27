@@ -9,23 +9,16 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
 import com.example.data.local.ChatMessage
 import com.example.data.local.IncomingMessage
-import com.example.data.local.LocalAIManager
-import com.example.data.local.SecurePreferencesManager
-import com.example.data.network.NetworkModule
-import com.example.data.network.WebSearchEngine
 import com.example.domain.models.AgentSettings
 import com.example.domain.models.InferenceRoute
 import com.example.domain.models.LocalSlmStatus
+import com.example.domain.models.PendingReplyDraft
 import com.example.domain.models.ReasoningResult
 import com.example.domain.models.ShizukuState
 import com.example.domain.models.TelemetryLogEntry
-import com.example.domain.repositories.AIReasoningEngine
-import com.example.services.ActionExecutor
+import com.example.services.DigitalTwinCoordinator
 import com.example.services.EntityNotificationListener
 import com.example.services.HiveForegroundService
-import com.example.services.ScreenReader
-import com.example.services.ShizukuManager
-import com.example.services.VoiceFeedbackManager
 import com.example.utils.TelemetryBus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -58,31 +51,22 @@ data class MainUiState(
     val localSlmStatus: LocalSlmStatus = LocalSlmStatus.UNINITIALIZED,
     val lastInferenceRoute: InferenceRoute = InferenceRoute.CLOUD_GROQ,
     val isNotificationListenerEnabled: Boolean = false,
-    val incomingMessages: List<IncomingMessage> = emptyList()
+    val incomingMessages: List<IncomingMessage> = emptyList(),
+    val pendingDrafts: List<PendingReplyDraft> = emptyList()
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
-    private val preferencesManager = SecurePreferencesManager(appContext)
+    private val coordinator = DigitalTwinCoordinator.getInstance(appContext)
+    private val preferencesManager = coordinator.preferencesManager
     private val database = AppDatabase.getInstance(appContext)
-    private val networkModule = NetworkModule(preferencesManager)
-    private val webSearchEngine = WebSearchEngine(networkModule)
-    val localAIManager = LocalAIManager(appContext, preferencesManager)
-    val screenReader = ScreenReader()
-    val voiceFeedbackManager = VoiceFeedbackManager(appContext, preferencesManager)
-    val shizukuManager = ShizukuManager(appContext)
-    private val actionExecutor = ActionExecutor(shizukuManager, screenReader, voiceFeedbackManager)
-    private val reasoningEngine = AIReasoningEngine(
-        chatDao = database.chatDao(),
-        preferencesManager = preferencesManager,
-        localAIManager = localAIManager,
-        networkModule = networkModule,
-        webSearchEngine = webSearchEngine,
-        actionExecutor = actionExecutor,
-        screenReader = screenReader,
-        voiceFeedbackManager = voiceFeedbackManager
-    )
+    private val networkModule = coordinator.networkModule
+    val localAIManager = coordinator.localAIManager
+    val screenReader = coordinator.screenReader
+    val voiceFeedbackManager = coordinator.voiceFeedbackManager
+    val shizukuManager = coordinator.shizukuManager
+    private val reasoningEngine = coordinator.reasoningEngine
 
     private val _isEntityRunning = MutableStateFlow(false)
     private val _currentStatus = MutableStateFlow("STANDBY")
@@ -149,8 +133,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiState> = combine(
         baseHardwareFlow,
         runtimeTelemetryFlow,
-        hybridStatusFlow
-    ) { hw, rt, hybrid ->
+        hybridStatusFlow,
+        coordinator.pendingDrafts
+    ) { hw, rt, hybrid, drafts ->
         val apiReady = hw.settings.groqApiKey.isNotBlank()
         MainUiState(
             isConnected = apiReady && (hw.shizuku.isReady || hw.accessEnabled),
@@ -169,7 +154,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             localSlmStatus = hybrid.localSlmStatus,
             lastInferenceRoute = hybrid.lastRoute,
             isNotificationListenerEnabled = hybrid.notificationListenerEnabled,
-            incomingMessages = hybrid.incomingMessages
+            incomingMessages = hybrid.incomingMessages,
+            pendingDrafts = drafts
         )
     }.stateIn(
         scope = viewModelScope,
@@ -257,7 +243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun buildSystemStatusSummary(): String {
         val snap = uiState.value
-        return "Shizuku=${snap.shizukuState.statusDetail}, Accessibility=${snap.isAccessibilityEnabled}, Overlay=${snap.isOverlayGranted}, LocalSLM=${snap.localSlmStatus.name}"
+        return "Shizuku=${snap.shizukuState.statusDetail}, Accessibility=${snap.isAccessibilityEnabled}, Overlay=${snap.isOverlayGranted}, SafeMode=${snap.settings.safeModeEnabled}"
     }
 
     fun startEntity() {
@@ -408,7 +394,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 is ReasoningResult.Success -> {
                     _lastInferenceRoute.value = result.route
                     _currentStatus.value = if (result.route == InferenceRoute.LOCAL_SLM) {
-                        "LOCAL SLM READY"
+                        "LOCAL FAST REPLY"
                     } else {
                         "DIRECTIVE COMPLETE"
                     }
@@ -447,6 +433,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         networkModule.getOkHttpClient()
         _statusBannerMessage.value = "Configuration encrypted & proxy pipeline updated."
         TelemetryBus.logInfo("SETTINGS", "Saved encrypted configuration (model=$modelName)")
+    }
+
+    fun setSafeModeEnabled(enabled: Boolean) {
+        preferencesManager.setSafeModeEnabled(enabled)
+        if (enabled) {
+            TelemetryBus.logInfo("SAFE_MODE", "Safe Mode ENABLED — Digital Twin replies require approval")
+        } else {
+            TelemetryBus.logWarn("SAFE_MODE", "Safe Mode DISABLED — Digital Twin will auto-reply via Shizuku")
+        }
+    }
+
+    fun approveDraft(draft: PendingReplyDraft) {
+        agentLoopScope.launch {
+            _currentStatus.value = "SENDING APPROVED REPLY…"
+            val (ok, detail) = coordinator.approveAndSendDraft(draft)
+            _statusBannerMessage.value = detail
+            _currentStatus.value = if (ok) "REPLY DISPATCHED" else "REPLY FAILED"
+        }
+    }
+
+    fun dismissDraft(draft: PendingReplyDraft) {
+        agentLoopScope.launch {
+            coordinator.dismissDraft(draft)
+        }
     }
 
     fun requestShizukuPermission() {

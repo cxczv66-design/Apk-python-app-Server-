@@ -33,6 +33,10 @@
     <string name="desc_notification_listener">Capture incoming messages from WhatsApp, Telegram, Messenger, and Instagram.</string>
     <string name="action_grant_notification_listener">Grant Notification Access</string>
     <string name="action_manage_notification_listener">Notification Listener Settings</string>
+    <string name="label_safe_mode">Safe Mode (Draft &amp; Approve)</string>
+    <string name="desc_safe_mode">When ON, Digital Twin drafts message replies for your approval. When OFF, Shizuku sends replies automatically.</string>
+    <string name="action_approve_send">Approve &amp; Send</string>
+    <string name="action_dismiss_draft">Dismiss</string>
 
     <string name="empty_logs">Telemetry stream idle. Configure Groq API key and initialize Entity to observe live neural trace.</string>
     <string name="empty_memory">Neural memory banks empty. Transmit a directive or launch the autonomous entity loop.</string>

@@ -258,7 +258,9 @@ fun MainScreen(
                                 onRequestShizuku = viewModel::requestShizukuPermission,
                                 onOpenAccessibility = viewModel::openAccessibilitySettings,
                                 onOpenOverlay = viewModel::openOverlaySettings,
-                                onClearLogs = viewModel::clearLogs
+                                onClearLogs = viewModel::clearLogs,
+                                onApproveDraft = viewModel::approveDraft,
+                                onDismissDraft = viewModel::dismissDraft
                             )
 
                             HiveTab.SETTINGS -> SettingsScreen(
@@ -268,6 +270,7 @@ fun MainScreen(
                                 onOpenAccessibility = viewModel::openAccessibilitySettings,
                                 onOpenOverlay = viewModel::openOverlaySettings,
                                 onOpenNotificationListener = viewModel::openNotificationListenerSettings,
+                                onToggleSafeMode = viewModel::setSafeModeEnabled,
                                 onToggleTts = viewModel::setTtsEnabled,
                                 onTestVoice = viewModel::testVoiceFeedback
                             )
