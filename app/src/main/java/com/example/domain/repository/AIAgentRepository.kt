@@ -15,6 +15,7 @@ import com.example.data.remote.WebSearchEngine
 import com.example.service.ActionExecutor
 import com.example.service.EntityAccessibilityService
 import com.example.service.TelemetryBus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -256,6 +257,10 @@ class AIAgentRepository(
                 reply = finalAssistantText,
                 actionsExecuted = executedActions
             )
+        } catch (e: CancellationException) {
+            val warnMsg = "Reasoning loop cancelled: ${e.message ?: "stopped"}"
+            TelemetryBus.logWarn("AI", warnMsg)
+            ReasoningResult.Failure(warnMsg)
         } catch (e: Exception) {
             val err = "Reasoning failure: ${e.message ?: e::class.java.simpleName}"
             TelemetryBus.logError("AI", err)

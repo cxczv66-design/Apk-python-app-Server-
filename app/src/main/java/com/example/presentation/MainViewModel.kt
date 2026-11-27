@@ -21,7 +21,11 @@ import com.example.service.ShizukuManager
 import com.example.service.ShizukuState
 import com.example.service.TelemetryBus
 import com.example.service.TelemetryLogEntry
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -71,6 +75,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isOverlayGranted = MutableStateFlow(false)
     private val _statusBannerMessage = MutableStateFlow<String?>(null)
 
+    private val agentLoopScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var entityLoopJob: Job? = null
 
     val uiState: StateFlow<MainUiState> = combine(
@@ -198,53 +203,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         entityLoopJob?.cancel()
-        entityLoopJob = viewModelScope.launch {
+        entityLoopJob = agentLoopScope.launch {
             var cycle = 1
-            while (isActive && _isEntityRunning.value) {
-                val prompt = if (cycle == 1) {
-                    objective
-                } else {
-                    "Continue autonomous monitoring for objective: \"$objective\". Check the latest screen snapshot; if the objective is complete or requires no action, respond clearly with [STANDBY] and summarize."
-                }
+            try {
+                while (isActive && _isEntityRunning.value) {
+                    val prompt = if (cycle == 1) {
+                        objective
+                    } else {
+                        "Continue autonomous monitoring for objective: \"$objective\". Check the latest screen snapshot; if the objective is complete or requires no action, respond clearly with [STANDBY] and summarize."
+                    }
 
-                val result = repository.runReasoningLoop(
-                    userInput = prompt,
-                    includeScreenContext = true,
-                    onStatusUpdate = { status -> _currentStatus.value = status }
-                )
+                    val result = repository.runReasoningLoop(
+                        userInput = prompt,
+                        includeScreenContext = true,
+                        onStatusUpdate = { status -> _currentStatus.value = status }
+                    )
 
-                when (result) {
-                    is ReasoningResult.Success -> {
-                        _currentStatus.value = "CYCLE $cycle COMPLETE"
-                        if (result.reply.contains("[STANDBY]", ignoreCase = true) ||
-                            result.actionsExecuted.isEmpty()
-                        ) {
-                            TelemetryBus.logInfo("CORE", "Objective settled after cycle $cycle; entering standby")
+                    when (result) {
+                        is ReasoningResult.Success -> {
+                            _currentStatus.value = "CYCLE $cycle COMPLETE"
+                            if (result.reply.contains("[STANDBY]", ignoreCase = true) ||
+                                result.actionsExecuted.isEmpty()
+                            ) {
+                                TelemetryBus.logInfo("CORE", "Objective settled after cycle $cycle; entering standby")
+                                break
+                            }
+                        }
+
+                        is ReasoningResult.Failure -> {
+                            _currentStatus.value = "ERROR: ${result.errorMessage.take(48)}"
+                            _statusBannerMessage.value = result.errorMessage
                             break
                         }
                     }
 
-                    is ReasoningResult.Failure -> {
-                        _currentStatus.value = "ERROR: ${result.errorMessage.take(48)}"
-                        _statusBannerMessage.value = result.errorMessage
+                    cycle++
+                    if (cycle > MAX_AUTONOMOUS_CYCLES) {
+                        TelemetryBus.logWarn("CORE", "Autonomous cycle cap ($MAX_AUTONOMOUS_CYCLES) reached")
                         break
                     }
+                    _currentStatus.value = "OBSERVING SCREEN…"
+                    delay(2000)
                 }
-
-                cycle++
-                if (cycle > MAX_AUTONOMOUS_CYCLES) {
-                    TelemetryBus.logWarn("CORE", "Autonomous cycle cap ($MAX_AUTONOMOUS_CYCLES) reached")
-                    break
+            } catch (e: CancellationException) {
+                TelemetryBus.logWarn("CORE", "Entity loop cancelled: ${e.message ?: "stopped"}")
+            } finally {
+                _isEntityRunning.value = false
+                if (_currentStatus.value.startsWith("CYCLE") || _currentStatus.value == "OBSERVING SCREEN…") {
+                    _currentStatus.value = "STANDBY"
                 }
-                _currentStatus.value = "OBSERVING SCREEN…"
-                delay(2000)
+                HiveForegroundService.stop(appContext)
             }
-
-            _isEntityRunning.value = false
-            if (_currentStatus.value.startsWith("CYCLE") || _currentStatus.value == "OBSERVING SCREEN…") {
-                _currentStatus.value = "STANDBY"
-            }
-            HiveForegroundService.stop(appContext)
         }
     }
 
@@ -261,7 +270,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clean = prompt.trim()
         if (clean.isEmpty()) return
 
-        viewModelScope.launch {
+        agentLoopScope.launch {
             _currentStatus.value = "PROCESSING DIRECTIVE…"
             val result = repository.runReasoningLoop(
                 userInput = clean,

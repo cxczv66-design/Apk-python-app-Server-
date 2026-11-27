@@ -7,13 +7,19 @@ import android.content.pm.PackageManager
 import android.os.IBinder
 import com.example.BuildConfig
 import com.example.IShellService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -37,6 +43,9 @@ data class ShizukuCommandResult(
 class ShizukuManager(private val context: Context) {
 
     private val appContext = context.applicationContext
+
+    // Dedicated scope decoupled from ViewModel/UI lifecycle so privileged commands complete reliably
+    private val shizukuScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val _state = MutableStateFlow(ShizukuState())
     val state: StateFlow<ShizukuState> = _state.asStateFlow()
@@ -210,54 +219,73 @@ class ShizukuManager(private val context: Context) {
         }
     }
 
-    suspend fun executeCommand(command: String): ShizukuCommandResult = withContext(Dispatchers.IO) {
+    suspend fun executeCommand(command: String): ShizukuCommandResult {
         val cleanCmd = command.trim()
         if (cleanCmd.isEmpty()) {
-            return@withContext ShizukuCommandResult(false, -1, "Empty command")
+            return ShizukuCommandResult(false, -1, "Empty command")
         }
 
-        try {
-            if (!Shizuku.pingBinder()) {
-                val msg = "Shizuku binder is not active. Start Shizuku service first."
-                TelemetryBus.logError("SHIZUKU", msg)
-                return@withContext ShizukuCommandResult(false, -1, msg)
-            }
+        // Always log the exact command before execution
+        TelemetryBus.logAction("SHIZUKU", "Dispatching command: $cleanCmd")
 
-            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                val msg = "Shizuku permission not granted."
-                TelemetryBus.logError("SHIZUKU", msg)
-                return@withContext ShizukuCommandResult(false, -1, msg)
-            }
-
-            if (shellService == null) {
-                bindUserService()
-                repeat(10) {
-                    if (shellService != null) return@repeat
-                    delay(150)
+        val deferred = shizukuScope.async {
+            withTimeout(COMMAND_TIMEOUT_MS) {
+                if (!Shizuku.pingBinder()) {
+                    val msg = "Shizuku binder is not alive (pingBinder=false). Start Shizuku service first."
+                    TelemetryBus.logError("SHIZUKU", msg)
+                    return@withTimeout ShizukuCommandResult(false, -1, msg)
                 }
-            }
 
-            val service = shellService
-            if (service != null) {
-                TelemetryBus.logAction("SHIZUKU", "exec> $cleanCmd")
-                val raw = service.executeCommand(cleanCmd)
-                val firstLine = raw.substringBefore('\n')
-                val exitCode = firstLine.removePrefix("EXIT:").toIntOrNull() ?: -1
-                val body = raw.substringAfter('\n', "")
-                val success = exitCode == 0
-                if (success) {
-                    TelemetryBus.logInfo(
-                        "SHIZUKU",
-                        "exit=0 ${body.take(120).ifEmpty { "(ok)" }}"
-                    )
-                } else {
-                    TelemetryBus.logError("SHIZUKU", "exit=$exitCode $body")
+                if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                    val msg = "Shizuku permission not granted."
+                    TelemetryBus.logError("SHIZUKU", msg)
+                    return@withTimeout ShizukuCommandResult(false, -1, msg)
                 }
-                return@withContext ShizukuCommandResult(success, exitCode, body)
-            }
 
-            // Fallback via Shizuku.newProcess reflection only if UserService binding timed out
-            executeViaLegacyProcess(cleanCmd)
+                if (shellService == null) {
+                    bindUserService()
+                    withTimeoutOrNull(USER_SERVICE_BIND_TIMEOUT_MS) {
+                        while (shellService == null) {
+                            delay(150)
+                        }
+                    }
+                }
+
+                val service = shellService
+                if (service != null) {
+                    TelemetryBus.logAction("SHIZUKU", "exec[UserService]> $cleanCmd")
+                    val raw = service.executeCommand(cleanCmd)
+                    val firstLine = raw.substringBefore('\n')
+                    val exitCode = firstLine.removePrefix("EXIT:").toIntOrNull() ?: -1
+                    val body = raw.substringAfter('\n', "")
+                    val success = exitCode == 0
+                    if (success) {
+                        TelemetryBus.logInfo(
+                            "SHIZUKU",
+                            "exit=0 ${body.take(150).ifEmpty { "(ok)" }}"
+                        )
+                    } else {
+                        TelemetryBus.logError("SHIZUKU", "exit=$exitCode $body")
+                    }
+                    return@withTimeout ShizukuCommandResult(success, exitCode, body)
+                }
+
+                executeViaLegacyProcess(cleanCmd)
+            }
+        }
+
+        return try {
+            deferred.await()
+        } catch (e: TimeoutCancellationException) {
+            val msg = "Shizuku command timed out after ${COMMAND_TIMEOUT_MS}ms: $cleanCmd"
+            TelemetryBus.logWarn("SHIZUKU", msg)
+            ShizukuCommandResult(false, -2, msg)
+        } catch (e: CancellationException) {
+            TelemetryBus.logWarn(
+                "SHIZUKU",
+                "Caller awaited cancellation for command '$cleanCmd' (running detached): ${e.message}"
+            )
+            ShizukuCommandResult(false, -3, "Command waiter cancelled: ${e.message ?: "cancelled"}")
         } catch (e: Exception) {
             val err = "Shizuku command exception: ${e.message ?: e::class.java.simpleName}"
             TelemetryBus.logError("SHIZUKU", err)
@@ -267,6 +295,12 @@ class ShizukuManager(private val context: Context) {
 
     private fun executeViaLegacyProcess(command: String): ShizukuCommandResult {
         return try {
+            if (!Shizuku.pingBinder()) {
+                val msg = "Shizuku binder lost before Shizuku.newProcess execution."
+                TelemetryBus.logError("SHIZUKU", msg)
+                return ShizukuCommandResult(false, -1, msg)
+            }
+
             val method = Shizuku::class.java.getDeclaredMethod(
                 "newProcess",
                 Array<String>::class.java,
@@ -274,15 +308,22 @@ class ShizukuManager(private val context: Context) {
                 String::class.java
             ).apply { isAccessible = true }
 
+            TelemetryBus.logAction("SHIZUKU", "exec[newProcess]> $command")
             val process = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
             val stdout = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
             val stderr = BufferedReader(InputStreamReader(process.errorStream)).use { it.readText() }
             val code = process.waitFor()
-            val combined = listOf(stdout.trim(), stderr.trim()).filter { it.isNotEmpty() }.joinToString("\n")
-            TelemetryBus.logAction("SHIZUKU", "fallback exec> $command (exit=$code)")
+            val combined = listOf(stdout.trim(), stderr.trim())
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
+            if (code == 0) {
+                TelemetryBus.logInfo("SHIZUKU", "newProcess exit=0 ${combined.take(150)}")
+            } else {
+                TelemetryBus.logError("SHIZUKU", "newProcess exit=$code $combined")
+            }
             ShizukuCommandResult(code == 0, code, combined)
         } catch (e: Exception) {
-            val err = "UserService unavailable and fallback failed: ${e.message}"
+            val err = "UserService unavailable and Shizuku.newProcess failed: ${e.message}"
             TelemetryBus.logError("SHIZUKU", err)
             ShizukuCommandResult(false, -1, err)
         }
@@ -306,5 +347,7 @@ class ShizukuManager(private val context: Context) {
 
     companion object {
         private const val REQUEST_CODE_SHIZUKU = 1001
+        private const val USER_SERVICE_BIND_TIMEOUT_MS = 10_000L
+        private const val COMMAND_TIMEOUT_MS = 15_000L
     }
 }
