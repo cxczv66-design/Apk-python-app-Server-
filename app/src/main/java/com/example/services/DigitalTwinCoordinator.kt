@@ -13,6 +13,7 @@ import com.example.domain.models.ReasoningResult
 import com.example.domain.repositories.AIReasoningEngine
 import com.example.domain.repositories.LocalResponseEngine
 import com.example.utils.TelemetryBus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,7 +29,12 @@ class DigitalTwinCoordinator(
     val screenReader: ScreenReader = ScreenReader(),
     val voiceFeedbackManager: VoiceFeedbackManager = VoiceFeedbackManager(context.applicationContext, preferencesManager),
     val shizukuManager: ShizukuManager = ShizukuManager(context.applicationContext),
-    val actionExecutor: ActionExecutor = ActionExecutor(shizukuManager, screenReader, voiceFeedbackManager),
+    val actionExecutor: ActionExecutor = ActionExecutor(
+        shizukuManager = shizukuManager,
+        screenReader = screenReader,
+        voiceFeedbackManager = voiceFeedbackManager,
+        appContext = context.applicationContext
+    ),
     val reasoningEngine: AIReasoningEngine = AIReasoningEngine(
         chatDao = database.chatDao(),
         preferencesManager = preferencesManager,
@@ -98,14 +104,25 @@ class DigitalTwinCoordinator(
     }
 
     suspend fun approveAndSendDraft(draft: PendingReplyDraft): Pair<Boolean, String> {
-        _pendingDrafts.update { list -> list.filterNot { it.incomingMessageId == draft.incomingMessageId } }
-        val result = actionExecutor.sendReplyViaShizuku(
-            appPackage = draft.appPackage,
-            sender = draft.sender,
-            replyText = draft.draftedReply
-        )
+        val result = try {
+            actionExecutor.sendReplyViaShizuku(
+                appPackage = draft.appPackage,
+                sender = draft.sender,
+                replyText = draft.draftedReply
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val err = "Failed to inject text. Check Accessibility permissions."
+            TelemetryBus.logError("TWIN", "[ERR] $err (${e.message ?: e::class.java.simpleName})")
+            false to err
+        }
+
         if (result.first) {
+            _pendingDrafts.update { list -> list.filterNot { it.incomingMessageId == draft.incomingMessageId } }
             incomingMessageDao.markAsProcessed(draft.incomingMessageId)
+        } else {
+            TelemetryBus.logError("TWIN", "[ERR] ${result.second}")
         }
         return result
     }

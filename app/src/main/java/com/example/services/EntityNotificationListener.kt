@@ -1,13 +1,24 @@
 package com.example.services
 
+import android.Manifest
 import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.text.TextUtils
+import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
 import com.example.data.local.AppDatabase
 import com.example.data.local.IncomingMessage
 import com.example.data.local.IncomingMessageDao
@@ -84,6 +95,7 @@ class EntityNotificationListener : NotificationListenerService() {
                 ownPackageName = applicationContext.packageName
             )
             if (persisted != null) {
+                postCapturedMessageNotification(applicationContext, persisted.sender)
                 DigitalTwinCoordinator.getInstance(applicationContext)
                     .handleIncomingNotification(persisted)
             }
@@ -92,6 +104,8 @@ class EntityNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val ENABLED_NOTIFICATION_LISTENERS_KEY = "enabled_notification_listeners"
+        const val CAPTURE_CHANNEL_ID = "hive_mind_message_capture_channel"
+        const val CAPTURE_NOTIFICATION_ID = 7702
 
         private val SYSTEM_IGNORED_PACKAGES = setOf(
             "android",
@@ -175,6 +189,69 @@ class EntityNotificationListener : NotificationListenerService() {
                 "[EAR] Captured message from $cleanSender on $appName"
             )
             return persisted
+        }
+
+        fun postCapturedMessageNotification(context: Context, senderName: String): Boolean {
+            val cleanSender = senderName.trim().ifEmpty { "Unknown" }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    TelemetryBus.logWarn(
+                        "EAR",
+                        "Cannot post background capture notification: POST_NOTIFICATIONS not granted"
+                    )
+                    return false
+                }
+            }
+
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    if (mgr != null && mgr.getNotificationChannel(CAPTURE_CHANNEL_ID) == null) {
+                        val channel = NotificationChannel(
+                            CAPTURE_CHANNEL_ID,
+                            "Hive Mind Background Capture",
+                            NotificationManager.IMPORTANCE_LOW
+                        ).apply {
+                            description = "Silent alerts when The Hive Mind captures incoming messages"
+                            setSound(null, null)
+                            enableVibration(false)
+                        }
+                        mgr.createNotificationChannel(channel)
+                    }
+                }
+
+                val openAppIntent = PendingIntent.getActivity(
+                    context,
+                    CAPTURE_NOTIFICATION_ID,
+                    Intent(context, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+
+                val notification = NotificationCompat.Builder(context, CAPTURE_CHANNEL_ID)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle("The Hive Mind")
+                    .setContentText("Hive Mind captured a message from $cleanSender")
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .setSilent(true)
+                    .setAutoCancel(true)
+                    .setContentIntent(openAppIntent)
+                    .build()
+
+                NotificationManagerCompat.from(context).notify(CAPTURE_NOTIFICATION_ID, notification)
+                true
+            } catch (e: SecurityException) {
+                TelemetryBus.logWarn("EAR", "Notification permission rejected: ${e.message}")
+                false
+            } catch (e: Exception) {
+                TelemetryBus.logWarn("EAR", "Failed to post capture notification: ${e.message}")
+                false
+            }
         }
 
         fun isNotificationListenerEnabled(context: Context): Boolean {

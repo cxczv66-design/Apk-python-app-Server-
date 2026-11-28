@@ -113,6 +113,7 @@ fun DashboardScreen(
     onClearLogs: () -> Unit,
     onApproveDraft: (PendingReplyDraft) -> Unit = {},
     onDismissDraft: (PendingReplyDraft) -> Unit = {},
+    onDismissReplyError: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val logListState = rememberLazyListState()
@@ -540,6 +541,64 @@ fun DashboardScreen(
                                 .weight(1f)
                                 .height(48.dp)
                                 .testTag("dismiss_draft_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_dismiss_draft),
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Clear Reply Injection Error Feedback Card (prevents silent fail/crash)
+            val replyError = uiState.lastReplyError
+            if (!replyError.isNullOrBlank()) {
+                CyberPanel(
+                    accentColor = DangerCrimson.copy(alpha = 0.85f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("reply_error_banner")
+                ) {
+                    Text(
+                        text = "REPLY INJECTION ERROR",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = DangerCrimson
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = replyError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CyberTextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onOpenAccessibility,
+                            shape = MaterialTheme.shapes.small,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DangerCrimson,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("reply_error_accessibility_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_open_accessibility_short),
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onDismissReplyError,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("reply_error_dismiss_button")
                         ) {
                             Text(
                                 text = stringResource(R.string.action_dismiss_draft),

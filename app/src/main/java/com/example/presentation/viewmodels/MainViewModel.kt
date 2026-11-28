@@ -52,7 +52,8 @@ data class MainUiState(
     val lastInferenceRoute: InferenceRoute = InferenceRoute.CLOUD_GROQ,
     val isNotificationListenerEnabled: Boolean = false,
     val incomingMessages: List<IncomingMessage> = emptyList(),
-    val pendingDrafts: List<PendingReplyDraft> = emptyList()
+    val pendingDrafts: List<PendingReplyDraft> = emptyList(),
+    val lastReplyError: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -76,6 +77,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isNotificationListenerEnabled = MutableStateFlow(false)
     private val _statusBannerMessage = MutableStateFlow<String?>(null)
     private val _lastInferenceRoute = MutableStateFlow(InferenceRoute.CLOUD_GROQ)
+    private val _lastReplyError = MutableStateFlow<String?>(null)
 
     private val incomingMessageDao = database.incomingMessageDao()
 
@@ -130,12 +132,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private val draftUiFlow = combine(
+        coordinator.pendingDrafts,
+        _lastReplyError
+    ) { drafts, replyError ->
+        drafts to replyError
+    }
+
     val uiState: StateFlow<MainUiState> = combine(
         baseHardwareFlow,
         runtimeTelemetryFlow,
         hybridStatusFlow,
-        coordinator.pendingDrafts
-    ) { hw, rt, hybrid, drafts ->
+        draftUiFlow
+    ) { hw, rt, hybrid, (drafts, replyError) ->
         val apiReady = hw.settings.groqApiKey.isNotBlank()
         MainUiState(
             isConnected = apiReady && (hw.shizuku.isReady || hw.accessEnabled),
@@ -155,7 +164,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastInferenceRoute = hybrid.lastRoute,
             isNotificationListenerEnabled = hybrid.notificationListenerEnabled,
             incomingMessages = hybrid.incomingMessages,
-            pendingDrafts = drafts
+            pendingDrafts = drafts,
+            lastReplyError = replyError
         )
     }.stateIn(
         scope = viewModelScope,
@@ -446,17 +456,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun approveDraft(draft: PendingReplyDraft) {
         agentLoopScope.launch {
+            _lastReplyError.value = null
             _currentStatus.value = "SENDING APPROVED REPLY…"
-            val (ok, detail) = coordinator.approveAndSendDraft(draft)
-            _statusBannerMessage.value = detail
-            _currentStatus.value = if (ok) "REPLY DISPATCHED" else "REPLY FAILED"
+            try {
+                val (ok, detail) = coordinator.approveAndSendDraft(draft)
+                if (ok) {
+                    _lastReplyError.value = null
+                    _statusBannerMessage.value = detail
+                    _currentStatus.value = "REPLY DISPATCHED"
+                } else {
+                    val formattedError = if (detail.startsWith("[ERR]")) detail else "[ERR] $detail"
+                    _lastReplyError.value = formattedError
+                    _statusBannerMessage.value = formattedError
+                    _currentStatus.value = "REPLY FAILED"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val err = "[ERR] Failed to inject text. Check Accessibility permissions."
+                TelemetryBus.logError("TWIN", "$err (${e.message ?: e::class.java.simpleName})")
+                _lastReplyError.value = err
+                _statusBannerMessage.value = err
+                _currentStatus.value = "REPLY FAILED"
+            }
         }
     }
 
     fun dismissDraft(draft: PendingReplyDraft) {
         agentLoopScope.launch {
+            _lastReplyError.value = null
             coordinator.dismissDraft(draft)
         }
+    }
+
+    fun dismissReplyError() {
+        _lastReplyError.value = null
     }
 
     fun requestShizukuPermission() {

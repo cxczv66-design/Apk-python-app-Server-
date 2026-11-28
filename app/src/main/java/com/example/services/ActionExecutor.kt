@@ -1,5 +1,6 @@
 package com.example.services
 
+import android.content.Context
 import com.example.domain.models.DeviceActionPayload
 import com.example.utils.TelemetryBus
 import kotlinx.coroutines.CancellationException
@@ -18,7 +19,8 @@ import kotlinx.serialization.json.decodeFromJsonElement
 class ActionExecutor(
     private val shizukuManager: ShizukuManager,
     private val screenReader: ScreenReader = ScreenReader(),
-    private val voiceFeedbackManager: VoiceFeedbackManager? = null
+    private val voiceFeedbackManager: VoiceFeedbackManager? = null,
+    private val appContext: Context? = null
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -306,33 +308,32 @@ class ActionExecutor(
 
             "type_text" -> {
                 val text = payload.text ?: return "Missing text for type_text"
-                TelemetryBus.logAction("ACTION", "Executing type_text (${text.length} chars)")
-                val injected = screenReader.injectText(text)
+                TelemetryBus.logAction("ACTION", "Executing type_text (${text.length} chars) via Clipboard/Accessibility")
+                val injected = screenReader.focusAndPasteFromClipboard(appContext, text)
                 if (injected) {
                     voiceFeedbackManager?.speakStatus("Text entered.")
                     delay(DELAY_TYPE_MS)
                     if (captureSnapshot) {
                         val fresh = screenReader.refreshSnapshot().take(1500)
-                        "Injected text and waited ${DELAY_TYPE_MS}ms.\n[UPDATED SCREEN SNAPSHOT]\n$fresh"
+                        "Injected text via Accessibility and waited ${DELAY_TYPE_MS}ms.\n[UPDATED SCREEN SNAPSHOT]\n$fresh"
                     } else {
                         "Injected text into focused input field (${DELAY_TYPE_MS}ms)."
                     }
                 } else {
-                    val escaped = text.replace("\"", "\\\"").replace(" ", "%s")
-                    val cmd = "input text \"$escaped\""
-                    TelemetryBus.logAction("ACTION", "Executing command: $cmd")
-                    val fallback = shizukuManager.executeCommand(cmd)
-                    if (fallback.success) {
+                    val pastedViaShizuku = tryShizukuClipboardPasteFallback(text)
+                    if (pastedViaShizuku) {
                         voiceFeedbackManager?.speakStatus("Text entered.")
                         delay(DELAY_TYPE_MS)
                         if (captureSnapshot) {
                             val fresh = screenReader.refreshSnapshot().take(1500)
-                            "Injected text via Shizuku fallback and waited ${DELAY_TYPE_MS}ms.\n[UPDATED SCREEN SNAPSHOT]\n$fresh"
+                            "Pasted clipboard text via Shizuku fallback and waited ${DELAY_TYPE_MS}ms.\n[UPDATED SCREEN SNAPSHOT]\n$fresh"
                         } else {
-                            "Injected text via Shizuku input fallback (${DELAY_TYPE_MS}ms)."
+                            "Pasted clipboard text via Shizuku fallback (${DELAY_TYPE_MS}ms)."
                         }
                     } else {
-                        "Failed to inject text via Accessibility or Shizuku: ${fallback.output}"
+                        val err = "Failed to inject text. Check Accessibility permissions."
+                        TelemetryBus.logError("ACTION", "[ERR] $err")
+                        err
                     }
                 }
             }
@@ -420,6 +421,42 @@ class ActionExecutor(
         }
     }
 
+    private suspend fun tryShizukuClipboardPasteFallback(text: String): Boolean {
+        val copied = screenReader.copyTextToClipboard(appContext, text)
+        if (!copied) return false
+
+        val bounds = screenReader.findChatInputBounds()
+        if (bounds != null) {
+            val (cx, cy) = bounds
+            val tapRes = shizukuManager.executeCommand("input tap $cx $cy")
+            if (tapRes.success) {
+                delay(250L)
+                val keyPasteRes = shizukuManager.executeCommand("input keyevent $KEYCODE_PASTE")
+                if (keyPasteRes.success) {
+                    return true
+                }
+            }
+
+            // Long-press the input field to bring up the system Paste menu, then click Paste/لصق
+            val longPressRes = shizukuManager.executeCommand("input swipe $cx $cy $cx $cy 800")
+            if (longPressRes.success) {
+                delay(450L)
+                if (screenReader.clickByText("Paste") || screenReader.clickByText("لصق")) {
+                    return true
+                }
+            }
+        }
+
+        // Only allow KEYCODE_PASTE blind fallback when Accessibility is already active or focused
+        if (screenReader.isConnected.value) {
+            val keyPasteRes = shizukuManager.executeCommand("input keyevent $KEYCODE_PASTE")
+            if (keyPasteRes.success) {
+                return true
+            }
+        }
+        return false
+    }
+
     suspend fun sendReplyViaShizuku(
         appPackage: String,
         sender: String,
@@ -432,17 +469,22 @@ class ActionExecutor(
         }
 
         return try {
-            TelemetryBus.logAction("TWIN", "Sending reply to \"$sender\" on $safePkg via Shizuku")
+            TelemetryBus.logAction("TWIN", "Preparing reply to \"$sender\" on $safePkg (Clipboard + Accessibility)")
 
-            // 1. Launch / bring the chat app to the foreground via Shizuku
+            // 1. Copy reply (supports Arabic/Unicode safely) to Android Clipboard first
+            screenReader.copyTextToClipboard(appContext, cleanReply)
+
+            // 2. Launch / bring the chat app to the foreground via Shizuku
             val launchCmd = "monkey -p $safePkg -c android.intent.category.LAUNCHER 1"
             val launchRes = shizukuManager.executeCommand(launchCmd)
             if (!launchRes.success) {
-                return false to "Failed to open $safePkg via Shizuku: ${launchRes.output}"
+                val msg = "Failed to open $safePkg via Shizuku: ${launchRes.output}"
+                TelemetryBus.logError("TWIN", "[ERR] $msg")
+                return false to msg
             }
             delay(DELAY_LAUNCH_OR_NEW_SCREEN_MS)
 
-            // 2. If not already inside the sender's chat thread, try clicking sender row via Accessibility
+            // 3. If not already inside the sender's chat thread, try clicking sender row via Accessibility
             if (sender.isNotBlank()) {
                 val openedChat = screenReader.clickByText(sender)
                 if (openedChat) {
@@ -450,19 +492,24 @@ class ActionExecutor(
                 }
             }
 
-            // 3. Inject reply text via Accessibility first (supports Unicode/Arabic) or Shizuku input text
-            val injected = screenReader.injectText(cleanReply)
-            if (!injected) {
-                val escaped = cleanReply.replace("\"", "\\\"").replace(" ", "%s")
-                val typeRes = shizukuManager.executeCommand("input text \"$escaped\"")
-                if (!typeRes.success) {
-                    return false to "Failed to input reply text via Shizuku: ${typeRes.output}"
-                }
+            // 4. Find chat EditText via Accessibility, perform ACTION_FOCUS then ACTION_PASTE (never shell `input text`)
+            val injected = screenReader.focusAndPasteFromClipboard(appContext, cleanReply)
+            val textReady = if (injected) {
+                true
+            } else {
+                // 5. Fallback via Shizuku KEYCODE_PASTE (279) or long-press Paste menu if Accessibility paste failed
+                tryShizukuClipboardPasteFallback(cleanReply)
+            }
+
+            if (!textReady) {
+                val err = "Failed to inject text. Check Accessibility permissions."
+                TelemetryBus.logError("TWIN", "[ERR] $err")
+                return false to err
             }
             delay(DELAY_TYPE_MS)
 
-            // 4. Trigger Send button via Accessibility ("Send" / "إرسال") or Shizuku Enter keyevent 66
-            val clickedSend = screenReader.clickByText("Send") || screenReader.clickByText("إرسال")
+            // 6. Find Send button via Accessibility ("Send" / "إرسال" / :id/send) and click, or Enter keyevent 66
+            val clickedSend = screenReader.clickSendButton()
             val sendOk = if (clickedSend) {
                 true
             } else {
@@ -474,13 +521,15 @@ class ActionExecutor(
                 TelemetryBus.logAction("TWIN", "Reply dispatched to $sender on $safePkg")
                 true to "Reply sent to $sender on $safePkg."
             } else {
-                false to "Typed reply but failed to press Send via Shizuku."
+                val err = "Text pasted but Send button was not found. Check Accessibility permissions."
+                TelemetryBus.logError("TWIN", "[ERR] $err")
+                false to err
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val err = "Shizuku auto-reply error: ${e.message ?: e::class.java.simpleName}"
-            TelemetryBus.logError("TWIN", err)
+            val err = "Failed to inject text. Check Accessibility permissions."
+            TelemetryBus.logError("TWIN", "[ERR] $err (${e.message ?: e::class.java.simpleName})")
             false to err
         }
     }
@@ -558,6 +607,7 @@ class ActionExecutor(
         private const val DELAY_SWIPE_MS = 500L
         private const val DELAY_TYPE_MS = 300L
         private const val DEFAULT_WAIT_MS = 500L
+        private const val KEYCODE_PASTE = 279
 
         private fun formatPackageNameForSpeech(packageName: String): String {
             val parts = packageName.split('.').filter {

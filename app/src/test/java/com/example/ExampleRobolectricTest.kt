@@ -1,10 +1,15 @@
 package com.example
 
+import android.Manifest
 import android.app.Application
+import android.app.Notification
+import android.app.NotificationManager
+import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
@@ -56,8 +61,11 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import com.example.presentation.ui.screens.DashboardScreen
+import com.example.presentation.viewmodels.MainUiState
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -665,5 +673,74 @@ class ExampleRobolectricTest {
             assertEquals("25 multiplied by 4 is 100.", coordinator.pendingDrafts.value[1].draftedReply)
         }
         db.close()
+    }
+
+    @Test
+    fun `arabic reply copies to clipboard and fails gracefully without crash when accessibility is unavailable`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val shizuku = ShizukuManager(context)
+        val screenReader = ScreenReader()
+        val executor = ActionExecutor(shizuku, screenReader, appContext = context)
+        val arabicReply = "أيوب غير متاح حالياً، أنا مساعده الذكي. كيف يمكنني مساعدتك؟"
+
+        TelemetryBus.clear()
+        val (ok, message) = runBlocking {
+            executor.sendReplyViaShizuku(
+                appPackage = "com.whatsapp",
+                sender = "Omar",
+                replyText = arabicReply
+            )
+        }
+
+        // In Robolectric Shizuku/Accessibility are inactive, so it must fail cleanly without NPE
+        assertFalse(ok)
+        assertTrue(message.isNotBlank())
+
+        // ClipboardManager must still hold the Arabic text cleanly
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+        assertEquals(arabicReply, clipText)
+
+        // Ensure [ERR] log entry was emitted
+        assertTrue(TelemetryBus.logs.value.any { it.message.contains("[ERR]") })
+    }
+
+    @Test
+    fun `notification listener posts silent low priority capture notification for new message`() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        val posted = EntityNotificationListener.postCapturedMessageNotification(context, "Omar")
+        assertTrue(posted)
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val activeNotifications = shadowOf(nm).allNotifications
+        assertTrue(activeNotifications.isNotEmpty())
+        val contentText = activeNotifications.last().extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        assertEquals("Hive Mind captured a message from Omar", contentText)
+    }
+
+    @Test
+    fun `dashboard screen displays clear reply error banner without crashing`() {
+        composeRule.setContent {
+            TheHiveMindTheme {
+                DashboardScreen(
+                    uiState = MainUiState(
+                        lastReplyError = "[ERR] Failed to inject text. Check Accessibility permissions."
+                    ),
+                    onObjectiveChange = {},
+                    onStartOrStopEntity = {},
+                    onNavigateToSettings = {},
+                    onRequestShizuku = {},
+                    onOpenAccessibility = {},
+                    onOpenOverlay = {},
+                    onClearLogs = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("reply_error_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("reply_error_accessibility_button").assertIsDisplayed()
+        composeRule.onNodeWithText("[ERR] Failed to inject text. Check Accessibility permissions.").assertIsDisplayed()
     }
 }

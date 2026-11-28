@@ -260,7 +260,8 @@ fun MainScreen(
                                 onOpenOverlay = viewModel::openOverlaySettings,
                                 onClearLogs = viewModel::clearLogs,
                                 onApproveDraft = viewModel::approveDraft,
-                                onDismissDraft = viewModel::dismissDraft
+                                onDismissDraft = viewModel::dismissDraft,
+                                onDismissReplyError = viewModel::dismissReplyError
                             )
 
                             HiveTab.SETTINGS -> SettingsScreen(
