@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import android.util.Log
 import com.example.data.local.SecurePreferencesManager
 import com.example.utils.TelemetryBus
 import kotlinx.coroutines.CancellationException
@@ -81,9 +82,9 @@ class ProtocolAutomation(
             return@withContext false
         }
 
-        val settings = preferencesManager.getSettings()
-        val bridgeUrl = settings.protocolBridgeUrl.trim()
-        if (!settings.protocolBridgeEnabled || bridgeUrl.isEmpty()) {
+        val bridgeEnabled = preferencesManager.isProtocolBridgeEnabled()
+        val bridgeUrl = preferencesManager.getProtocolBridgeUrl().trim()
+        if (!bridgeEnabled || bridgeUrl.isEmpty()) {
             lastProtocolError = "Protocol bridge disabled or unconfigured."
             TelemetryBus.logDebug("PROTO", "Skipped headless send ($cleanPlatform): bridge disabled")
             return@withContext false
@@ -152,6 +153,10 @@ class ProtocolAutomation(
         pendingAcks[requestId] = ackDeferred
 
         return try {
+            val connectMsg = "[BRIDGE] Attempting to connect to: $wsUrl"
+            TelemetryBus.logInfo("BRIDGE", connectMsg)
+            Log.i(TAG, connectMsg)
+
             val socket = ensureWebSocket(wsUrl, sessionToken)
             if (socket == null) {
                 lastProtocolError = "Unable to connect to WebSocket bridge at $wsUrl"
@@ -211,7 +216,7 @@ class ProtocolAutomation(
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        lastProtocolError = t.message ?: "WebSocket connection failed"
+                        lastProtocolError = "Unable to connect to WebSocket bridge at $wsUrl (${t.message ?: "connection failed"})"
                         openSignal.complete(false)
                         if (activeWebSocket === webSocket) {
                             activeWebSocket = null
@@ -272,6 +277,10 @@ class ProtocolAutomation(
             "${baseUrl.trimEnd('/')}/send"
         }
 
+        val connectMsg = "[BRIDGE] Attempting to connect to: $targetUrl"
+        TelemetryBus.logInfo("BRIDGE", connectMsg)
+        Log.i(TAG, connectMsg)
+
         val reqBuilder = Request.Builder()
             .url(targetUrl)
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -318,6 +327,7 @@ class ProtocolAutomation(
     }
 
     companion object {
+        private const val TAG = "ProtocolAutomation"
         private const val BRIDGE_CONNECT_TIMEOUT_MS = 350L
         private const val BRIDGE_IO_TIMEOUT_MS = 450L
         private const val BRIDGE_CALL_TIMEOUT_MS = 490L

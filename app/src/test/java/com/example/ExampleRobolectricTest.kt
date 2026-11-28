@@ -905,4 +905,49 @@ class ExampleRobolectricTest {
         assertTrue(AgentSettings.DEFAULT_SYSTEM_PROMPT.contains("advanced_search"))
         db.close()
     }
+
+    @Test
+    fun `protocol automation reads updated bridge url from encrypted preferences at connection time and logs attempt`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val writerPrefs = SecurePreferencesManager(context)
+        writerPrefs.saveProtocolBridgeConfig(
+            bridgeUrl = "ws://127.0.0.1:8765",
+            whatsappToken = "tok_initial",
+            telegramToken = "",
+            messengerToken = "",
+            enabled = true
+        )
+
+        // Separate SecurePreferencesManager instance simulating stale in-memory flow cache
+        val bridgePrefs = SecurePreferencesManager(context)
+        assertEquals("ws://127.0.0.1:8765", bridgePrefs.getSettings().protocolBridgeUrl)
+
+        // User saves new IP in Settings via writerPrefs
+        writerPrefs.saveProtocolBridgeConfig(
+            bridgeUrl = "ws://192.168.156.127:8765",
+            whatsappToken = "tok_updated",
+            telegramToken = "",
+            messengerToken = "",
+            enabled = true
+        )
+
+        TelemetryBus.clear()
+        val protocol = ProtocolAutomation(bridgePrefs)
+        val ok = runBlocking {
+            protocol.sendDirectMessage(
+                platform = "whatsapp",
+                recipientId = "12345@s.whatsapp.net",
+                message = "Bridge URL update test"
+            )
+        }
+
+        // No server is listening at 192.168.156.127:8765 in test, so send returns false,
+        // but it MUST attempt the updated URL and log it — NOT ws://127.0.0.1:8765.
+        assertFalse(ok)
+        val logs = TelemetryBus.logs.value.map { it.message }
+        assertTrue(logs.any { it.contains("[BRIDGE] Attempting to connect to: ws://192.168.156.127:8765") })
+        assertTrue(protocol.lastProtocolError?.contains("192.168.156.127:8765") == true)
+        assertFalse(logs.any { it.contains("127.0.0.1:8765") })
+        protocol.close()
+    }
 }

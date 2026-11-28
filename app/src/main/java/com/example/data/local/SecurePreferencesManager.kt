@@ -38,20 +38,41 @@ class SecurePreferencesManager(context: Context) {
 
     fun getSettings(): AgentSettings = _settingsFlow.value
 
+    fun refreshSettingsFromPrefs(): AgentSettings {
+        val fresh = loadSettings()
+        _settingsFlow.value = fresh
+        return fresh
+    }
+
+    fun getProtocolBridgeUrl(): String {
+        val raw = prefs.getString(KEY_PROTOCOL_BRIDGE_URL, AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL)
+            ?.trim()
+            .orEmpty()
+        return raw.ifEmpty { AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL }
+    }
+
+    fun isProtocolBridgeEnabled(): Boolean {
+        return prefs.getBoolean(KEY_PROTOCOL_BRIDGE_ENABLED, _settingsFlow.value.protocolBridgeEnabled)
+    }
+
     fun saveSettings(
         groqApiKey: String,
         proxyIp: String,
         proxyPort: String,
         systemPrompt: String,
         modelName: String = AgentSettings.DEFAULT_MODEL_NAME,
-        ttsEnabled: Boolean = _settingsFlow.value.ttsEnabled,
-        safeModeEnabled: Boolean = _settingsFlow.value.safeModeEnabled,
-        localModelPath: String = _settingsFlow.value.localModelPath,
-        protocolBridgeEnabled: Boolean = _settingsFlow.value.protocolBridgeEnabled,
-        protocolBridgeUrl: String = _settingsFlow.value.protocolBridgeUrl,
-        whatsappSessionToken: String = _settingsFlow.value.whatsappSessionToken,
-        telegramSessionToken: String = _settingsFlow.value.telegramSessionToken,
-        messengerSessionToken: String = _settingsFlow.value.messengerSessionToken
+        ttsEnabled: Boolean = prefs.getBoolean(KEY_TTS_ENABLED, _settingsFlow.value.ttsEnabled),
+        safeModeEnabled: Boolean = prefs.getBoolean(KEY_SAFE_MODE_ENABLED, _settingsFlow.value.safeModeEnabled),
+        localModelPath: String = prefs.getString(KEY_LOCAL_MODEL_PATH, _settingsFlow.value.localModelPath)
+            ?: _settingsFlow.value.localModelPath,
+        protocolBridgeEnabled: Boolean = isProtocolBridgeEnabled(),
+        protocolBridgeUrl: String = getProtocolBridgeUrl(),
+        whatsappSessionToken: String = prefs.getString(KEY_WHATSAPP_SESSION_TOKEN, _settingsFlow.value.whatsappSessionToken)
+            ?: _settingsFlow.value.whatsappSessionToken,
+        telegramSessionToken: String = prefs.getString(KEY_TELEGRAM_SESSION_TOKEN, _settingsFlow.value.telegramSessionToken)
+            ?: _settingsFlow.value.telegramSessionToken,
+        messengerSessionToken: String = prefs.getString(KEY_MESSENGER_SESSION_TOKEN, _settingsFlow.value.messengerSessionToken)
+            ?: _settingsFlow.value.messengerSessionToken
     ) {
         val cleanKey = groqApiKey.trim()
         val cleanIp = proxyIp.trim()
@@ -78,7 +99,7 @@ class SecurePreferencesManager(context: Context) {
             .putString(KEY_WHATSAPP_SESSION_TOKEN, cleanWaToken)
             .putString(KEY_TELEGRAM_SESSION_TOKEN, cleanTgToken)
             .putString(KEY_MESSENGER_SESSION_TOKEN, cleanMsgToken)
-            .apply()
+            .commit()
 
         _settingsFlow.value = AgentSettings(
             groqApiKey = cleanKey,
@@ -104,7 +125,7 @@ class SecurePreferencesManager(context: Context) {
         messengerToken: String,
         enabled: Boolean
     ) {
-        val current = _settingsFlow.value
+        val current = refreshSettingsFromPrefs()
         saveSettings(
             groqApiKey = current.groqApiKey,
             proxyIp = current.proxyIp,
@@ -123,29 +144,28 @@ class SecurePreferencesManager(context: Context) {
     }
 
     fun setProtocolBridgeEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_PROTOCOL_BRIDGE_ENABLED, enabled).apply()
-        _settingsFlow.value = _settingsFlow.value.copy(protocolBridgeEnabled = enabled)
+        prefs.edit().putBoolean(KEY_PROTOCOL_BRIDGE_ENABLED, enabled).commit()
+        _settingsFlow.value = refreshSettingsFromPrefs()
     }
 
     fun getProtocolSessionToken(platform: String): String {
         val normalized = platform.trim().lowercase()
-        val settings = _settingsFlow.value
         return when {
-            normalized.contains("whatsapp") -> settings.whatsappSessionToken
-            normalized.contains("telegram") -> settings.telegramSessionToken
+            normalized.contains("whatsapp") -> prefs.getString(KEY_WHATSAPP_SESSION_TOKEN, "") ?: ""
+            normalized.contains("telegram") -> prefs.getString(KEY_TELEGRAM_SESSION_TOKEN, "") ?: ""
             normalized.contains("messenger") || normalized.contains("facebook.orca") || normalized.contains("facebook.mlite") ->
-                settings.messengerSessionToken
+                prefs.getString(KEY_MESSENGER_SESSION_TOKEN, "") ?: ""
             else -> ""
-        }
+        }.trim()
     }
 
     fun setTtsEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_TTS_ENABLED, enabled).apply()
+        prefs.edit().putBoolean(KEY_TTS_ENABLED, enabled).commit()
         _settingsFlow.value = _settingsFlow.value.copy(ttsEnabled = enabled)
     }
 
     fun setSafeModeEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_SAFE_MODE_ENABLED, enabled).apply()
+        prefs.edit().putBoolean(KEY_SAFE_MODE_ENABLED, enabled).commit()
         _settingsFlow.value = _settingsFlow.value.copy(safeModeEnabled = enabled)
     }
 
@@ -164,6 +184,8 @@ class SecurePreferencesManager(context: Context) {
                 ?: AgentSettings.DEFAULT_LOCAL_MODEL_PATH,
             protocolBridgeEnabled = prefs.getBoolean(KEY_PROTOCOL_BRIDGE_ENABLED, false),
             protocolBridgeUrl = prefs.getString(KEY_PROTOCOL_BRIDGE_URL, AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL)
+                ?.trim()
+                ?.ifEmpty { AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL }
                 ?: AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL,
             whatsappSessionToken = prefs.getString(KEY_WHATSAPP_SESSION_TOKEN, "") ?: "",
             telegramSessionToken = prefs.getString(KEY_TELEGRAM_SESSION_TOKEN, "") ?: "",

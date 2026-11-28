@@ -486,6 +486,19 @@ fun SettingsScreen(
             CyberStaggeredReveal(delayMillis = 195) {
                 Button(
                     onClick = {
+                        val bridgeDirty = bridgeUrl.trim() != settings.protocolBridgeUrl.trim() ||
+                            whatsappToken.trim() != settings.whatsappSessionToken.trim() ||
+                            telegramToken.trim() != settings.telegramSessionToken.trim() ||
+                            messengerToken.trim() != settings.messengerSessionToken.trim()
+                        if (bridgeDirty) {
+                            onSaveProtocolBridgeConfig(
+                                bridgeUrl,
+                                whatsappToken,
+                                telegramToken,
+                                messengerToken,
+                                settings.protocolBridgeEnabled
+                            )
+                        }
                         onSaveSettings(apiKey, proxyIp, proxyPort, systemPrompt, modelName)
                     },
                     interactionSource = saveInteraction,

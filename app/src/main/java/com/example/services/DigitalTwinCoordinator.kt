@@ -143,7 +143,7 @@ class DigitalTwinCoordinator(
         sender: String,
         replyText: String
     ): Pair<Boolean, String> {
-        val settings = preferencesManager.getSettings()
+        val settings = preferencesManager.refreshSettingsFromPrefs()
         if (settings.hasProtocolBridgeConfigured) {
             val sentHeadless = protocolAutomation.sendDirectMessage(
                 platform = appPackage,
