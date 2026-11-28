@@ -38,6 +38,14 @@
     <string name="action_approve_send">Approve &amp; Send</string>
     <string name="action_dismiss_draft">Dismiss</string>
     <string name="action_open_accessibility_short">Check Accessibility</string>
+    <string name="label_protocol_bridge">Headless Protocol Bridge (&lt;500ms)</string>
+    <string name="desc_protocol_bridge">Route replies over local WebSocket/HTTP bridge (Baileys / Telegram / Messenger) without opening chat apps.</string>
+    <string name="label_protocol_bridge_url">Local Bridge URL (WebSocket or HTTP)</string>
+    <string name="label_whatsapp_token">WhatsApp Bridge Token (Encrypted)</string>
+    <string name="label_telegram_token">Telegram Session Token (Encrypted)</string>
+    <string name="label_messenger_token">Messenger Session Token (Encrypted)</string>
+    <string name="action_save_protocol_bridge">Save Encrypted Bridge Config</string>
+    <string name="action_grant_calendar">Grant Calendar Access</string>
 
     <string name="empty_logs">Telemetry stream idle. Configure Groq API key and initialize Entity to observe live neural trace.</string>
     <string name="empty_memory">Neural memory banks empty. Transmit a directive or launch the autonomous entity loop.</string>

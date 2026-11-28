@@ -46,7 +46,12 @@ class SecurePreferencesManager(context: Context) {
         modelName: String = AgentSettings.DEFAULT_MODEL_NAME,
         ttsEnabled: Boolean = _settingsFlow.value.ttsEnabled,
         safeModeEnabled: Boolean = _settingsFlow.value.safeModeEnabled,
-        localModelPath: String = _settingsFlow.value.localModelPath
+        localModelPath: String = _settingsFlow.value.localModelPath,
+        protocolBridgeEnabled: Boolean = _settingsFlow.value.protocolBridgeEnabled,
+        protocolBridgeUrl: String = _settingsFlow.value.protocolBridgeUrl,
+        whatsappSessionToken: String = _settingsFlow.value.whatsappSessionToken,
+        telegramSessionToken: String = _settingsFlow.value.telegramSessionToken,
+        messengerSessionToken: String = _settingsFlow.value.messengerSessionToken
     ) {
         val cleanKey = groqApiKey.trim()
         val cleanIp = proxyIp.trim()
@@ -54,6 +59,10 @@ class SecurePreferencesManager(context: Context) {
         val cleanModel = modelName.trim().ifEmpty { AgentSettings.DEFAULT_MODEL_NAME }
         val cleanPrompt = systemPrompt.trim().ifEmpty { AgentSettings.DEFAULT_SYSTEM_PROMPT }
         val cleanLocalPath = localModelPath.trim().ifEmpty { AgentSettings.DEFAULT_LOCAL_MODEL_PATH }
+        val cleanBridgeUrl = protocolBridgeUrl.trim().ifEmpty { AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL }
+        val cleanWaToken = whatsappSessionToken.trim()
+        val cleanTgToken = telegramSessionToken.trim()
+        val cleanMsgToken = messengerSessionToken.trim()
 
         prefs.edit()
             .putString(KEY_GROQ_API_KEY, cleanKey)
@@ -64,6 +73,11 @@ class SecurePreferencesManager(context: Context) {
             .putBoolean(KEY_TTS_ENABLED, ttsEnabled)
             .putBoolean(KEY_SAFE_MODE_ENABLED, safeModeEnabled)
             .putString(KEY_LOCAL_MODEL_PATH, cleanLocalPath)
+            .putBoolean(KEY_PROTOCOL_BRIDGE_ENABLED, protocolBridgeEnabled)
+            .putString(KEY_PROTOCOL_BRIDGE_URL, cleanBridgeUrl)
+            .putString(KEY_WHATSAPP_SESSION_TOKEN, cleanWaToken)
+            .putString(KEY_TELEGRAM_SESSION_TOKEN, cleanTgToken)
+            .putString(KEY_MESSENGER_SESSION_TOKEN, cleanMsgToken)
             .apply()
 
         _settingsFlow.value = AgentSettings(
@@ -74,8 +88,55 @@ class SecurePreferencesManager(context: Context) {
             systemPrompt = cleanPrompt,
             ttsEnabled = ttsEnabled,
             safeModeEnabled = safeModeEnabled,
-            localModelPath = cleanLocalPath
+            localModelPath = cleanLocalPath,
+            protocolBridgeEnabled = protocolBridgeEnabled,
+            protocolBridgeUrl = cleanBridgeUrl,
+            whatsappSessionToken = cleanWaToken,
+            telegramSessionToken = cleanTgToken,
+            messengerSessionToken = cleanMsgToken
         )
+    }
+
+    fun saveProtocolBridgeConfig(
+        bridgeUrl: String,
+        whatsappToken: String,
+        telegramToken: String,
+        messengerToken: String,
+        enabled: Boolean
+    ) {
+        val current = _settingsFlow.value
+        saveSettings(
+            groqApiKey = current.groqApiKey,
+            proxyIp = current.proxyIp,
+            proxyPort = current.proxyPort,
+            systemPrompt = current.systemPrompt,
+            modelName = current.modelName,
+            ttsEnabled = current.ttsEnabled,
+            safeModeEnabled = current.safeModeEnabled,
+            localModelPath = current.localModelPath,
+            protocolBridgeEnabled = enabled,
+            protocolBridgeUrl = bridgeUrl,
+            whatsappSessionToken = whatsappToken,
+            telegramSessionToken = telegramToken,
+            messengerSessionToken = messengerToken
+        )
+    }
+
+    fun setProtocolBridgeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PROTOCOL_BRIDGE_ENABLED, enabled).apply()
+        _settingsFlow.value = _settingsFlow.value.copy(protocolBridgeEnabled = enabled)
+    }
+
+    fun getProtocolSessionToken(platform: String): String {
+        val normalized = platform.trim().lowercase()
+        val settings = _settingsFlow.value
+        return when {
+            normalized.contains("whatsapp") -> settings.whatsappSessionToken
+            normalized.contains("telegram") -> settings.telegramSessionToken
+            normalized.contains("messenger") || normalized.contains("facebook.orca") || normalized.contains("facebook.mlite") ->
+                settings.messengerSessionToken
+            else -> ""
+        }
     }
 
     fun setTtsEnabled(enabled: Boolean) {
@@ -100,7 +161,13 @@ class SecurePreferencesManager(context: Context) {
             ttsEnabled = prefs.getBoolean(KEY_TTS_ENABLED, true),
             safeModeEnabled = prefs.getBoolean(KEY_SAFE_MODE_ENABLED, true),
             localModelPath = prefs.getString(KEY_LOCAL_MODEL_PATH, AgentSettings.DEFAULT_LOCAL_MODEL_PATH)
-                ?: AgentSettings.DEFAULT_LOCAL_MODEL_PATH
+                ?: AgentSettings.DEFAULT_LOCAL_MODEL_PATH,
+            protocolBridgeEnabled = prefs.getBoolean(KEY_PROTOCOL_BRIDGE_ENABLED, false),
+            protocolBridgeUrl = prefs.getString(KEY_PROTOCOL_BRIDGE_URL, AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL)
+                ?: AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL,
+            whatsappSessionToken = prefs.getString(KEY_WHATSAPP_SESSION_TOKEN, "") ?: "",
+            telegramSessionToken = prefs.getString(KEY_TELEGRAM_SESSION_TOKEN, "") ?: "",
+            messengerSessionToken = prefs.getString(KEY_MESSENGER_SESSION_TOKEN, "") ?: ""
         )
     }
 
@@ -116,5 +183,10 @@ class SecurePreferencesManager(context: Context) {
         private const val KEY_TTS_ENABLED = "tts_enabled"
         private const val KEY_SAFE_MODE_ENABLED = "safe_mode_enabled"
         private const val KEY_LOCAL_MODEL_PATH = "local_model_path"
+        private const val KEY_PROTOCOL_BRIDGE_ENABLED = "protocol_bridge_enabled"
+        private const val KEY_PROTOCOL_BRIDGE_URL = "protocol_bridge_url"
+        private const val KEY_WHATSAPP_SESSION_TOKEN = "protocol_whatsapp_session_token"
+        private const val KEY_TELEGRAM_SESSION_TOKEN = "protocol_telegram_session_token"
+        private const val KEY_MESSENGER_SESSION_TOKEN = "protocol_messenger_session_token"
     }
 }

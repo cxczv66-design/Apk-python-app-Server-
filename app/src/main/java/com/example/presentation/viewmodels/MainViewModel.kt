@@ -493,6 +493,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lastReplyError.value = null
     }
 
+    fun setProtocolBridgeEnabled(enabled: Boolean) {
+        preferencesManager.setProtocolBridgeEnabled(enabled)
+        TelemetryBus.logInfo(
+            "PROTO",
+            if (enabled) "Headless Protocol Bridge ENABLED" else "Headless Protocol Bridge DISABLED"
+        )
+    }
+
+    fun saveProtocolBridgeConfig(
+        bridgeUrl: String,
+        whatsappToken: String,
+        telegramToken: String,
+        messengerToken: String,
+        enabled: Boolean
+    ) {
+        preferencesManager.saveProtocolBridgeConfig(
+            bridgeUrl = bridgeUrl,
+            whatsappToken = whatsappToken,
+            telegramToken = telegramToken,
+            messengerToken = messengerToken,
+            enabled = enabled
+        )
+        _statusBannerMessage.value = "Protocol bridge tokens encrypted & saved."
+        TelemetryBus.logInfo("PROTO", "Encrypted protocol bridge config updated ($bridgeUrl)")
+    }
+
     fun requestShizukuPermission() {
         shizukuManager.requestPermission()
     }
@@ -569,6 +595,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         entityLoopJob?.cancel()
+        coordinator.protocolAutomation.close()
         shizukuManager.release()
         voiceFeedbackManager.shutdown()
         localAIManager.close()

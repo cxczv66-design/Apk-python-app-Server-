@@ -172,6 +172,7 @@ class LocalResponseEngine {
             "inspect", "screen", "app", "navigate", "monitor", "verify", "calculate",
             "compute", "solve", "explain", "summarize", "translate", "write", "code",
             "why", "weather", "news", "price", "recipe", "schedule", "remind",
+            "pdf", "calendar", "event", "wifi", "bluetooth", "brightness", "volume", "scrape",
             "افتح", "شغل", "ابحث", "اضغط", "اكتب", "الشاشة", "الاعدادات",
             "احسب", "اشرح", "لخص", "ترجم", "لماذا"
         )
@@ -186,6 +187,7 @@ class LocalResponseEngine {
             "check screen",
             "look up",
             "send message",
+            "deep search",
             "كيف اعمل",
             "كيف اسوي",
             "كيف احل"

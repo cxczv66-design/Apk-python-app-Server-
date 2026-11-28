@@ -272,6 +272,8 @@ fun MainScreen(
                                 onOpenOverlay = viewModel::openOverlaySettings,
                                 onOpenNotificationListener = viewModel::openNotificationListenerSettings,
                                 onToggleSafeMode = viewModel::setSafeModeEnabled,
+                                onToggleProtocolBridge = viewModel::setProtocolBridgeEnabled,
+                                onSaveProtocolBridgeConfig = viewModel::saveProtocolBridgeConfig,
                                 onToggleTts = viewModel::setTtsEnabled,
                                 onTestVoice = viewModel::testVoiceFeedback
                             )

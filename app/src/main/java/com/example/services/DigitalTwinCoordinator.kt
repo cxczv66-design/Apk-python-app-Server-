@@ -8,10 +8,12 @@ import com.example.data.local.LocalAIManager
 import com.example.data.local.SecurePreferencesManager
 import com.example.data.network.NetworkModule
 import com.example.data.network.WebSearchEngine
+import com.example.data.remote.ProtocolAutomation
 import com.example.domain.models.PendingReplyDraft
 import com.example.domain.models.ReasoningResult
 import com.example.domain.repositories.AIReasoningEngine
 import com.example.domain.repositories.LocalResponseEngine
+import com.example.domain.repositories.SkillManager
 import com.example.utils.TelemetryBus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,11 +26,19 @@ class DigitalTwinCoordinator(
     val preferencesManager: SecurePreferencesManager = SecurePreferencesManager(context.applicationContext),
     private val database: AppDatabase = AppDatabase.getInstance(context.applicationContext),
     val networkModule: NetworkModule = NetworkModule(preferencesManager),
+    val webSearchEngine: WebSearchEngine = WebSearchEngine(networkModule),
     val localResponseEngine: LocalResponseEngine = LocalResponseEngine(),
     val localAIManager: LocalAIManager = LocalAIManager(context.applicationContext, preferencesManager),
     val screenReader: ScreenReader = ScreenReader(),
     val voiceFeedbackManager: VoiceFeedbackManager = VoiceFeedbackManager(context.applicationContext, preferencesManager),
     val shizukuManager: ShizukuManager = ShizukuManager(context.applicationContext),
+    val protocolAutomation: ProtocolAutomation = ProtocolAutomation(preferencesManager),
+    val skillManager: SkillManager = SkillManager(
+        context = context.applicationContext,
+        shizukuManager = shizukuManager,
+        webSearchEngine = webSearchEngine,
+        protocolAutomation = protocolAutomation
+    ),
     val actionExecutor: ActionExecutor = ActionExecutor(
         shizukuManager = shizukuManager,
         screenReader = screenReader,
@@ -41,10 +51,11 @@ class DigitalTwinCoordinator(
         localAIManager = localAIManager,
         localResponseEngine = localResponseEngine,
         networkModule = networkModule,
-        webSearchEngine = WebSearchEngine(networkModule),
+        webSearchEngine = webSearchEngine,
         actionExecutor = actionExecutor,
         screenReader = screenReader,
-        voiceFeedbackManager = voiceFeedbackManager
+        voiceFeedbackManager = voiceFeedbackManager,
+        skillManager = skillManager
     ),
     private val incomingMessageDao: IncomingMessageDao = database.incomingMessageDao()
 ) {
@@ -81,9 +92,9 @@ class DigitalTwinCoordinator(
                 } else {
                     TelemetryBus.logAction(
                         "TWIN",
-                        "Safe Mode OFF — auto-sending ${result.route} reply to ${incoming.sender} on $appDisplayName"
+                        "Safe Mode OFF — dispatching ${result.route} reply to ${incoming.sender} on $appDisplayName"
                     )
-                    val (sent, detail) = actionExecutor.sendReplyViaShizuku(
+                    val (sent, detail) = dispatchReplyHeadlessOrUi(
                         appPackage = incoming.appPackage,
                         sender = incoming.sender,
                         replyText = result.reply
@@ -105,7 +116,7 @@ class DigitalTwinCoordinator(
 
     suspend fun approveAndSendDraft(draft: PendingReplyDraft): Pair<Boolean, String> {
         val result = try {
-            actionExecutor.sendReplyViaShizuku(
+            dispatchReplyHeadlessOrUi(
                 appPackage = draft.appPackage,
                 sender = draft.sender,
                 replyText = draft.draftedReply
@@ -125,6 +136,35 @@ class DigitalTwinCoordinator(
             TelemetryBus.logError("TWIN", "[ERR] ${result.second}")
         }
         return result
+    }
+
+    private suspend fun dispatchReplyHeadlessOrUi(
+        appPackage: String,
+        sender: String,
+        replyText: String
+    ): Pair<Boolean, String> {
+        val settings = preferencesManager.getSettings()
+        if (settings.hasProtocolBridgeConfigured) {
+            val sentHeadless = protocolAutomation.sendDirectMessage(
+                platform = appPackage,
+                recipientId = sender,
+                message = replyText
+            )
+            if (sentHeadless) {
+                voiceFeedbackManager.speakStatus("Replied to $sender.")
+                return true to "Headless reply sent to $sender in ${protocolAutomation.lastDispatchLatencyMs}ms."
+            }
+            TelemetryBus.logWarn(
+                "PROTO",
+                "Protocol bridge unavailable (${protocolAutomation.lastProtocolError}); falling back to Accessibility/Shizuku UI dispatch"
+            )
+        }
+
+        return actionExecutor.sendReplyViaShizuku(
+            appPackage = appPackage,
+            sender = sender,
+            replyText = replyText
+        )
     }
 
     suspend fun dismissDraft(draft: PendingReplyDraft) {

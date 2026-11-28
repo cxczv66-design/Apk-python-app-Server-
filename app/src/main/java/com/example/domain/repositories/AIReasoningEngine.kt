@@ -48,7 +48,8 @@ class AIReasoningEngine(
     private val actionExecutor: ActionExecutor,
     private val screenReader: ScreenReader = ScreenReader(),
     private val voiceFeedbackManager: VoiceFeedbackManager? = null,
-    private val rateLimitCooldownMs: Long = RATE_LIMIT_COOLDOWN_MS
+    private val rateLimitCooldownMs: Long = RATE_LIMIT_COOLDOWN_MS,
+    private val skillManager: SkillManager? = null
 ) {
     private val json: Json = networkModule.json
 
@@ -300,10 +301,11 @@ class AIReasoningEngine(
             TelemetryBus.logInfo("AI", "User directive queued (${history.size} memory nodes loaded)")
 
             val conversation = mutableListOf<GroqMessage>()
+            val effectiveSystemPrompt = buildEffectiveSystemPrompt(settings.systemPrompt)
             conversation.add(
                 GroqMessage(
                     role = "system",
-                    content = settings.systemPrompt
+                    content = effectiveSystemPrompt
                 )
             )
 
@@ -564,13 +566,30 @@ class AIReasoningEngine(
         }
     }
 
+    private fun buildEffectiveSystemPrompt(basePrompt: String): String {
+        if (skillManager == null || basePrompt.contains("read_pdf") && basePrompt.contains("advanced_search")) {
+            return basePrompt
+        }
+        return """
+            $basePrompt
+
+            [MULTI-AGENT SKILLS AVAILABLE]
+            Choose the most direct JSON tool for the objective:
+            - `read_pdf`: Extract text from a local PDF path or content URI and summarize it.
+            - `manage_calendar`: Read, create, or update Google Calendar events (`operation`: read/create/update).
+            - `system_control`: Control device `wifi`, `bluetooth`, `brightness`, or `volume` directly via Shizuku.
+            - `advanced_search`: Search the web and scrape the top 3 URLs with Jsoup for deep context.
+            - `send_direct_message`: Send instant headless replies on WhatsApp, Telegram, or Messenger via protocol bridge.
+        """.trimIndent()
+    }
+
     private suspend fun executeToolCall(toolCall: GroqToolCall): String {
         val fnName = toolCall.function.name
         val rawArgs = toolCall.function.arguments
 
         return try {
-            when (fnName) {
-                "search_web" -> {
+            when {
+                fnName == "search_web" -> {
                     val argsObj = json.parseToJsonElement(rawArgs).jsonObject
                     val query = argsObj["query"]?.jsonPrimitive?.content.orEmpty()
                     TelemetryBus.logAction("TOOL", "search_web(query=\"$query\")")
@@ -580,9 +599,14 @@ class AIReasoningEngine(
                     webSearchEngine.search(query)
                 }
 
-                "device_action" -> {
+                fnName == "device_action" -> {
                     TelemetryBus.logAction("TOOL", "device_action($rawArgs)")
                     actionExecutor.executeJson(rawArgs)
+                }
+
+                skillManager != null && skillManager.isSkillName(fnName) -> {
+                    TelemetryBus.logAction("SKILL", "Dispatching multi-agent skill $fnName")
+                    skillManager.executeSkill(fnName, rawArgs)
                 }
 
                 else -> {
@@ -652,7 +676,7 @@ class AIReasoningEngine(
             }
         }
 
-        return listOf(
+        val baseTools = listOf(
             GroqTool(
                 type = "function",
                 function = GroqToolFunction(
@@ -670,6 +694,7 @@ class AIReasoningEngine(
                 )
             )
         )
+        return baseTools + skillManager?.buildSkillTools().orEmpty()
     }
 
     companion object {

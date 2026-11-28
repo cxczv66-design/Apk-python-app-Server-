@@ -60,11 +60,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -101,17 +107,45 @@ fun SettingsScreen(
     onOpenOverlay: () -> Unit,
     onOpenNotificationListener: () -> Unit = {},
     onToggleSafeMode: (Boolean) -> Unit = {},
+    onToggleProtocolBridge: (Boolean) -> Unit = {},
+    onSaveProtocolBridgeConfig: (
+        bridgeUrl: String,
+        whatsappToken: String,
+        telegramToken: String,
+        messengerToken: String,
+        enabled: Boolean
+    ) -> Unit = { _, _, _, _, _ -> },
     onToggleTts: (Boolean) -> Unit = {},
     onTestVoice: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val settings = uiState.settings
     var apiKey by rememberSaveable { mutableStateOf(settings.groqApiKey) }
     var proxyIp by rememberSaveable { mutableStateOf(settings.proxyIp) }
     var proxyPort by rememberSaveable { mutableStateOf(settings.proxyPort) }
     var modelName by rememberSaveable { mutableStateOf(settings.modelName) }
     var systemPrompt by rememberSaveable { mutableStateOf(settings.systemPrompt) }
+    var bridgeUrl by rememberSaveable { mutableStateOf(settings.protocolBridgeUrl) }
+    var whatsappToken by rememberSaveable { mutableStateOf(settings.whatsappSessionToken) }
+    var telegramToken by rememberSaveable { mutableStateOf(settings.telegramSessionToken) }
+    var messengerToken by rememberSaveable { mutableStateOf(settings.messengerSessionToken) }
     var showApiKey by remember { mutableStateOf(false) }
+
+    var hasCalendarPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) ==
+                PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        hasCalendarPermission = grants[Manifest.permission.READ_CALENDAR] == true &&
+            grants[Manifest.permission.WRITE_CALENDAR] == true
+    }
 
     LaunchedEffect(settings) {
         if (apiKey.isEmpty() && settings.groqApiKey.isNotEmpty()) apiKey = settings.groqApiKey
@@ -119,6 +153,10 @@ fun SettingsScreen(
         if (proxyPort.isEmpty() && settings.proxyPort.isNotEmpty()) proxyPort = settings.proxyPort
         if (modelName.isEmpty()) modelName = settings.modelName
         if (systemPrompt.isEmpty()) systemPrompt = settings.systemPrompt
+        if (bridgeUrl.isEmpty() && settings.protocolBridgeUrl.isNotEmpty()) bridgeUrl = settings.protocolBridgeUrl
+        if (whatsappToken.isEmpty() && settings.whatsappSessionToken.isNotEmpty()) whatsappToken = settings.whatsappSessionToken
+        if (telegramToken.isEmpty() && settings.telegramSessionToken.isNotEmpty()) telegramToken = settings.telegramSessionToken
+        if (messengerToken.isEmpty() && settings.messengerSessionToken.isNotEmpty()) messengerToken = settings.messengerSessionToken
     }
 
     val saveInteraction = remember { MutableInteractionSource() }
@@ -692,6 +730,156 @@ fun SettingsScreen(
                                 modifier = Modifier.testTag("safe_mode_switch")
                             )
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            calendarPermissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.READ_CALENDAR,
+                                    Manifest.permission.WRITE_CALENDAR
+                                )
+                            )
+                        },
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("calendar_permission_button")
+                    ) {
+                        Text(
+                            text = if (hasCalendarPermission) {
+                                "Calendar Skill OK"
+                            } else {
+                                stringResource(R.string.action_grant_calendar)
+                            },
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+
+            // Headless Protocol Bridge & Encrypted Session Tokens
+            CyberStaggeredReveal(delayMillis = 260) {
+                CyberPanel(
+                    accentColor = if (settings.protocolBridgeEnabled) NeonCyan.copy(alpha = 0.65f) else CyberBorder,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.label_protocol_bridge),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (settings.protocolBridgeEnabled) NeonCyan else CyberTextPrimary
+                            )
+                            Text(
+                                text = stringResource(R.string.desc_protocol_bridge),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CyberTextSecondary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = settings.protocolBridgeEnabled,
+                            onCheckedChange = onToggleProtocolBridge,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = CyberVoid,
+                                checkedTrackColor = NeonCyan,
+                                uncheckedThumbColor = CyberTextSecondary,
+                                uncheckedTrackColor = CyberBorder
+                            ),
+                            modifier = Modifier.testTag("protocol_bridge_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = bridgeUrl,
+                        onValueChange = { bridgeUrl = it },
+                        label = { Text(stringResource(R.string.label_protocol_bridge_url)) },
+                        placeholder = { Text(AgentSettings.DEFAULT_PROTOCOL_BRIDGE_URL, color = CyberTextMuted) },
+                        singleLine = true,
+                        colors = fieldColors,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("protocol_bridge_url_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = whatsappToken,
+                        onValueChange = { whatsappToken = it },
+                        label = { Text(stringResource(R.string.label_whatsapp_token)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        colors = fieldColors,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("whatsapp_token_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = telegramToken,
+                        onValueChange = { telegramToken = it },
+                        label = { Text(stringResource(R.string.label_telegram_token)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        colors = fieldColors,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("telegram_token_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = messengerToken,
+                        onValueChange = { messengerToken = it },
+                        label = { Text(stringResource(R.string.label_messenger_token)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        colors = fieldColors,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("messenger_token_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            onSaveProtocolBridgeConfig(
+                                bridgeUrl,
+                                whatsappToken,
+                                telegramToken,
+                                messengerToken,
+                                settings.protocolBridgeEnabled
+                            )
+                        },
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("save_protocol_bridge_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_save_protocol_bridge),
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
                 }
             }

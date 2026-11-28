@@ -18,6 +18,31 @@ class WebSearchEngine(
         }
 
         try {
+            val results = searchStructured(cleanQuery, maxResults)
+            if (results.isEmpty()) {
+                return@withContext "No search results found for \"$cleanQuery\"."
+            }
+
+            buildString {
+                appendLine("Search results for \"$cleanQuery\":")
+                results.forEachIndexed { index, item ->
+                    appendLine("${index + 1}. ${item.title}")
+                    if (item.url.isNotBlank()) appendLine("   URL: ${item.url}")
+                    if (item.snippet.isNotBlank()) appendLine("   Snippet: ${item.snippet}")
+                }
+            }.trim()
+        } catch (e: Exception) {
+            val err = "Web search exception: ${e.message ?: e::class.java.simpleName}"
+            TelemetryBus.logError("SEARCH", err)
+            err
+        }
+    }
+
+    suspend fun searchStructured(query: String, maxResults: Int = 5): List<WebSearchResult> =
+        withContext(Dispatchers.IO) {
+            val cleanQuery = query.trim()
+            if (cleanQuery.isEmpty()) return@withContext emptyList()
+
             TelemetryBus.logAction("SEARCH", "Querying DuckDuckGo: \"$cleanQuery\"")
             val url = "https://html.duckduckgo.com/html/".toHttpUrl()
                 .newBuilder()
@@ -40,34 +65,57 @@ class WebSearchEngine(
                 if (!response.isSuccessful) {
                     val err = "Web search HTTP failure (${response.code}): ${response.message}"
                     TelemetryBus.logError("SEARCH", err)
-                    return@withContext err
+                    return@withContext emptyList()
                 }
 
                 val html = response.body?.string().orEmpty()
-                if (html.isBlank()) {
-                    return@withContext "No HTML body returned from DuckDuckGo."
-                }
+                if (html.isBlank()) return@withContext emptyList()
 
                 val results = parseDuckDuckGoHtml(html, maxResults)
-                if (results.isEmpty()) {
-                    TelemetryBus.logWarn("SEARCH", "No structured results parsed for \"$cleanQuery\"")
-                    return@withContext "No search results found for \"$cleanQuery\"."
+                TelemetryBus.logInfo("SEARCH", "Parsed ${results.size} web results for \"$cleanQuery\"")
+                results
+            }
+        }
+
+    suspend fun scrapeUrlText(rawUrl: String, maxChars: Int = 1800): String = withContext(Dispatchers.IO) {
+        val targetUrl = unwrapDuckDuckGoRedirect(rawUrl)
+        if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+            return@withContext "Skipped invalid URL: $targetUrl"
+        }
+
+        try {
+            val request = Request.Builder()
+                .url(targetUrl)
+                .get()
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                )
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .build()
+
+            networkModule.getOkHttpClient().newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@withContext "HTTP ${response.code} fetching $targetUrl"
+                }
+                val html = response.body?.string().orEmpty()
+                if (html.isBlank()) {
+                    return@withContext "Empty HTML returned from $targetUrl"
                 }
 
-                TelemetryBus.logInfo("SEARCH", "Parsed ${results.size} web results for \"$cleanQuery\"")
-                buildString {
-                    appendLine("Search results for \"$cleanQuery\":")
-                    results.forEachIndexed { index, item ->
-                        appendLine("${index + 1}. ${item.title}")
-                        if (item.url.isNotBlank()) appendLine("   URL: ${item.url}")
-                        if (item.snippet.isNotBlank()) appendLine("   Snippet: ${item.snippet}")
-                    }
-                }.trim()
+                val doc = Jsoup.parse(html, targetUrl)
+                doc.select("script, style, nav, footer, header, aside, noscript").remove()
+                val title = doc.title().trim()
+                val bodyText = doc.body()?.text()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                val summaryBody = bodyText.take(maxChars)
+                if (title.isNotEmpty()) {
+                    "[$title]\n$summaryBody"
+                } else {
+                    summaryBody
+                }
             }
         } catch (e: Exception) {
-            val err = "Web search exception: ${e.message ?: e::class.java.simpleName}"
-            TelemetryBus.logError("SEARCH", err)
-            err
+            "Scrape error for $targetUrl: ${e.message ?: e::class.java.simpleName}"
         }
     }
 
@@ -80,7 +128,7 @@ class WebSearchEngine(
             if (parsed.size >= maxResults) break
             val titleLink = element.selectFirst("a.result__a") ?: continue
             val title = titleLink.text().trim()
-            val href = titleLink.attr("href").trim()
+            val href = unwrapDuckDuckGoRedirect(titleLink.attr("href").trim())
             val snippet = element.selectFirst(".result__snippet")?.text()?.trim().orEmpty()
             if (title.isNotEmpty()) {
                 parsed.add(
@@ -93,5 +141,20 @@ class WebSearchEngine(
             }
         }
         return parsed
+    }
+
+    private fun unwrapDuckDuckGoRedirect(rawHref: String): String {
+        val clean = rawHref.trim()
+        val normalized = if (clean.startsWith("//")) "https:$clean" else clean
+        return try {
+            if (normalized.contains("duckduckgo.com/l/?") && normalized.contains("uddg=")) {
+                val parsed = normalized.toHttpUrl()
+                parsed.queryParameter("uddg") ?: normalized
+            } else {
+                normalized
+            }
+        } catch (_: Exception) {
+            normalized
+        }
     }
 }

@@ -19,6 +19,7 @@ import com.example.data.local.LocalAIManager
 import com.example.data.local.SecurePreferencesManager
 import com.example.data.network.NetworkModule
 import com.example.data.network.WebSearchEngine
+import com.example.domain.models.AgentSettings
 import com.example.domain.models.DeviceActionPayload
 import com.example.domain.models.GroqChatRequest
 import com.example.domain.models.GroqMessage
@@ -33,7 +34,9 @@ import com.example.presentation.ui.theme.TheHiveMindTheme
 import com.example.presentation.viewmodels.MainViewModel
 import androidx.compose.ui.test.performScrollTo
 import com.example.data.local.IncomingMessage
+import com.example.data.remote.ProtocolAutomation
 import com.example.domain.repositories.LocalResponseEngine
+import com.example.domain.repositories.SkillManager
 import com.example.services.ActionExecutor
 import com.example.services.DigitalTwinCoordinator
 import com.example.services.EntityNotificationListener
@@ -52,9 +55,12 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -742,5 +748,161 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("reply_error_banner").assertIsDisplayed()
         composeRule.onNodeWithTag("reply_error_accessibility_button").assertIsDisplayed()
         composeRule.onNodeWithText("[ERR] Failed to inject text. Check Accessibility permissions.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `protocol automation dispatches headless message under 500ms with encrypted session token`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = SecurePreferencesManager(context)
+        prefs.saveProtocolBridgeConfig(
+            bridgeUrl = "http://127.0.0.1:8765",
+            whatsappToken = "wa_encrypted_tok_123",
+            telegramToken = "tg_encrypted_tok_456",
+            messengerToken = "",
+            enabled = true
+        )
+
+        var capturedAuth = ""
+        var capturedBody = ""
+        val customClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                capturedAuth = req.header("Authorization").orEmpty()
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                capturedBody = buf.readUtf8()
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"ok":true}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val protocol = ProtocolAutomation(prefs, customClient)
+        val ok = runBlocking {
+            protocol.sendDirectMessage(
+                platform = "com.whatsapp",
+                recipientId = "201001234567@s.whatsapp.net",
+                message = "مرحبا من الوكيل الصامت"
+            )
+        }
+
+        assertTrue(ok)
+        assertTrue(protocol.lastDispatchLatencyMs < 500L)
+        assertEquals("Bearer wa_encrypted_tok_123", capturedAuth)
+        assertTrue(capturedBody.contains("\"platform\":\"whatsapp\""))
+        assertTrue(capturedBody.contains("مرحبا من الوكيل الصامت"))
+    }
+
+    @Test
+    fun `skill manager executes read_pdf advanced_search and gracefully handles calendar permissions`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = SecurePreferencesManager(context)
+        val interceptor = Interceptor { chain ->
+            val url = chain.request().url.toString()
+            val html = when {
+                url.contains("duckduckgo.com") -> """
+                    <html><body>
+                    <div class="result"><a class="result__a" href="https://example.com/a">Article One</a><span class="result__snippet">First snippet</span></div>
+                    <div class="result"><a class="result__a" href="https://example.com/b">Article Two</a><span class="result__snippet">Second snippet</span></div>
+                    <div class="result"><a class="result__a" href="https://example.com/c">Article Three</a><span class="result__snippet">Third snippet</span></div>
+                    </body></html>
+                """.trimIndent()
+                url.contains("/a") -> "<html><head><title>Page A</title></head><body><p>Deep content from URL A.</p></body></html>"
+                url.contains("/b") -> "<html><head><title>Page B</title></head><body><p>Deep content from URL B.</p></body></html>"
+                else -> "<html><head><title>Page C</title></head><body><p>Deep content from URL C.</p></body></html>"
+            }
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(html.toResponseBody("text/html".toMediaType()))
+                .build()
+        }
+
+        val networkModule = NetworkModule(prefs, extraInterceptor = interceptor)
+        val webSearchEngine = WebSearchEngine(networkModule)
+        val shizuku = ShizukuManager(context)
+        val protocol = ProtocolAutomation(prefs)
+        val skillManager = SkillManager(context, shizuku, webSearchEngine, protocol)
+
+        // 1. read_pdf test with synthetic PDF file
+        val pdfFile = File(context.cacheDir, "sample_hive_test.pdf")
+        pdfFile.writeText(
+            """
+            %PDF-1.4
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+            2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+            3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj
+            4 0 obj << /Length 44 >>
+            stream
+            BT (Hello Hive Mind PDF Summary) Tj ET
+            endstream
+            endobj
+            %%EOF
+            """.trimIndent()
+        )
+
+        runBlocking {
+            val pdfReport = skillManager.executeSkill(
+                SkillManager.SKILL_READ_PDF,
+                """{"path":"${pdfFile.absolutePath}"}"""
+            )
+            assertTrue(pdfReport.contains("Hello Hive Mind PDF Summary"))
+
+            // 2. advanced_search scrapes top 3 URLs via Jsoup
+            val searchReport = skillManager.executeSkill(
+                SkillManager.SKILL_ADVANCED_SEARCH,
+                """{"query":"Hive Mind AI","max_urls":3}"""
+            )
+            assertTrue(searchReport.contains("Deep content from URL A."))
+            assertTrue(searchReport.contains("Deep content from URL B."))
+            assertTrue(searchReport.contains("Deep content from URL C."))
+
+            // 3. manage_calendar without runtime permission returns helpful message without crashing
+            val calReport = skillManager.executeSkill(
+                SkillManager.SKILL_MANAGE_CALENDAR,
+                """{"operation":"read"}"""
+            )
+            assertTrue(calReport.contains("READ_CALENDAR") || calReport.contains("Calendar"))
+        }
+        pdfFile.delete()
+    }
+
+    @Test
+    fun `reasoning engine registers all Phase 6 skill tools and updated system prompt`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = SecurePreferencesManager(context)
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val networkModule = NetworkModule(prefs)
+        val webSearchEngine = WebSearchEngine(networkModule)
+        val shizuku = ShizukuManager(context)
+        val skillManager = SkillManager(context, shizuku, webSearchEngine)
+        val engine = AIReasoningEngine(
+            chatDao = db.chatDao(),
+            preferencesManager = prefs,
+            networkModule = networkModule,
+            webSearchEngine = webSearchEngine,
+            actionExecutor = ActionExecutor(shizuku, ScreenReader(), appContext = context),
+            skillManager = skillManager
+        )
+
+        val toolNames = engine.buildToolDefinitions().map { it.function.name }
+        assertTrue(toolNames.contains("read_pdf"))
+        assertTrue(toolNames.contains("manage_calendar"))
+        assertTrue(toolNames.contains("system_control"))
+        assertTrue(toolNames.contains("advanced_search"))
+        assertTrue(toolNames.contains("send_direct_message"))
+        assertTrue(AgentSettings.DEFAULT_SYSTEM_PROMPT.contains("read_pdf"))
+        assertTrue(AgentSettings.DEFAULT_SYSTEM_PROMPT.contains("manage_calendar"))
+        assertTrue(AgentSettings.DEFAULT_SYSTEM_PROMPT.contains("system_control"))
+        assertTrue(AgentSettings.DEFAULT_SYSTEM_PROMPT.contains("advanced_search"))
+        db.close()
     }
 }
